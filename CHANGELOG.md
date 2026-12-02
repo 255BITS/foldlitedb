@@ -5,6 +5,11 @@ Release dates below are UTC publication dates. See the
 before moving existing databases to 0.5.0. Each version links its GitHub release;
 the 0.2.0 release also includes a receipt for its tested distributions.
 
+## 0.5.1
+
+- Update the native Python extension to PyO3 0.29.3 and rustix 1.1.6, and refresh the bundled native license notices.
+- Existing 0.5.0 logs and portable views are compatible with this patch.
+
 ## Unreleased
 
 ## [0.5.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.5.0) — 2026-11-22
