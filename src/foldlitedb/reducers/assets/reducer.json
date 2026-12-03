@@ -1,6 +1,6 @@
 {
   "abi": 1,
-  "sha256": "48f6fa6067ffabf483d4aa317e54a44104d3b3deb6197d168252f4011b218a27",
+  "sha256": "42c5a763efd108d198de2ca3c61e8fba217d1b31c6ec3b754b60262d11c653e4",
   "bytes": 244354,
   "rust": "1.90.0",
   "max_memory_bytes": 16777216,
