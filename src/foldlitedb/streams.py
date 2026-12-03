@@ -75,21 +75,52 @@ def read_jsonl_page(path, state, *, consume, encode, limit=100,
         data = handle.read(max_bytes)
         read_end = offset + len(data)
         documents, cursors, consumed = [], [], 0
-        for _ in range(limit):
-            end = data.find(b'\n', consumed)
-            if end < 0:
-                break
-            if max_frame_bytes is not None and end + 1 - consumed > max_frame_bytes:
-                raise ValueError(f'{label.capitalize()} frame exceeds byte budget')
-            document, update = consume(data[consumed:end], state)
-            documents.append(document)
-            anchor = (anchor + data[consumed:end + 1])[-ANCHOR_BYTES:]
-            consumed = end + 1
-            state.update(update, offset=offset + consumed, anchor=hashlib.sha256(anchor).hexdigest())
-            if bind_file:
-                state['file'] = identity
-            if include_cursors:
-                cursors.append(encode(state))
+        data_find = data.find
+        docs_append = documents.append
+        if include_cursors:
+            sha256 = hashlib.sha256
+            cursors_append = cursors.append
+            for _ in range(limit):
+                end = data_find(b'\n', consumed)
+                if end < 0:
+                    break
+                line_end = end + 1
+                if max_frame_bytes is not None and line_end - consumed > max_frame_bytes:
+                    raise ValueError(f'{label.capitalize()} frame exceeds byte budget')
+                document, update = consume(data[consumed:end], state)
+                docs_append(document)
+                if line_end - consumed >= ANCHOR_BYTES:
+                    anchor = data[line_end - ANCHOR_BYTES:line_end]
+                else:
+                    anchor = (anchor + data[consumed:line_end])[-ANCHOR_BYTES:]
+                consumed = line_end
+                state.update(update)
+                state['offset'] = offset + consumed
+                state['anchor'] = sha256(anchor).hexdigest()
+                if bind_file:
+                    state['file'] = identity
+                cursors_append(encode(state))
+        else:
+            for _ in range(limit):
+                end = data_find(b'\n', consumed)
+                if end < 0:
+                    break
+                line_end = end + 1
+                if max_frame_bytes is not None and line_end - consumed > max_frame_bytes:
+                    raise ValueError(f'{label.capitalize()} frame exceeds byte budget')
+                document, update = consume(data[consumed:end], state)
+                docs_append(document)
+                consumed = line_end
+                state.update(update)
+                state['offset'] = offset + consumed
+                if bind_file:
+                    state['file'] = identity
+            if consumed:
+                if consumed >= ANCHOR_BYTES:
+                    anchor = data[consumed - ANCHOR_BYTES:consumed]
+                else:
+                    anchor = (anchor + data[:consumed])[-ANCHOR_BYTES:]
+                state['anchor'] = hashlib.sha256(anchor).hexdigest()
         if not documents and len(data) == max_bytes and read_end < stat.st_size:
             raise ValueError(f'Next {label} exceeds max_bytes; increase the byte limit (maximum {MAX_PAGE_BYTES})')
         if bind_file:

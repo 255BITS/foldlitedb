@@ -4,10 +4,52 @@ from __future__ import annotations
 import hashlib
 from importlib.resources import files
 import json
+import math
 import threading
 from typing import Any
 
 from ..database import DatabaseError, _encode
+from ..types import _ENCODE_TRANSPORT_UTF8, _MAX_SAFE_INT, _validate_value
+
+_MISSING = object()
+
+
+def _encode_add_request(state: Any, values: Any) -> str:
+    """Validate and encode a reducer ``add`` request with a fast path for positioned contributions."""
+    try:
+        _validate_value(state, 1, 64)
+        if type(values) is list or type(values) is tuple:
+            for item in values:
+                if type(item) is dict and len(item) == 2:
+                    v = item.get("value", _MISSING)
+                    pos = item.get("position", _MISSING)
+                    if v is not _MISSING and pos is not _MISSING:
+                        pt = type(pos)
+                        if (pt is list or pt is tuple) and len(pos) == 2:
+                            p0, p1 = pos[0], pos[1]
+                            if (
+                                type(p0) is int
+                                and -_MAX_SAFE_INT <= p0 <= _MAX_SAFE_INT
+                                and type(p1) is str
+                                and p1.isascii()
+                            ):
+                                vt = type(v)
+                                if (
+                                    (vt is float and math.isfinite(v))
+                                    or (vt is int and -_MAX_SAFE_INT <= v <= _MAX_SAFE_INT)
+                                    or v is None
+                                ):
+                                    continue
+                _validate_value(item, 2, 64)
+        else:
+            _validate_value(values, 1, 64)
+        return _ENCODE_TRANSPORT_UTF8({"op": "add", "state": state, "values": values})
+    except DatabaseError:
+        raise
+    except RecursionError as error:
+        raise DatabaseError("Portable JSON nesting is too deep") from error
+    except (TypeError, ValueError) as error:
+        raise DatabaseError(f"Expected finite JSON values: {error}") from error
 
 MAX_REQUEST_BYTES = 262_144
 MAX_BATCH_VALUES = 1024
@@ -80,14 +122,9 @@ class Reducer:
         with self._lock:
             return self._native.memory_bytes
 
-    def request(self, request: dict[str, Any]) -> Any:
-        if not isinstance(request, dict):
-            raise ReducerError("Request must be a JSON object")
-        try:
-            encoded = _encode(request)
-        except DatabaseError as error:
-            raise ReducerError(str(error)) from error
-        if len(encoded.encode("utf-8")) > MAX_REQUEST_BYTES:
+    def _execute_encoded(self, encoded: str) -> Any:
+        encoded_bytes = len(encoded) if encoded.isascii() else len(encoded.encode("utf-8"))
+        if encoded_bytes > MAX_REQUEST_BYTES:
             raise ReducerError("Request exceeds 262144 bytes")
         with self._lock:
             try:
@@ -107,6 +144,23 @@ class Reducer:
             if "ok" not in response:
                 raise ReducerError("Reducer response missing 'ok' or 'error' field")
             return response["ok"]
+
+    def request(self, request: dict[str, Any]) -> Any:
+        if not isinstance(request, dict):
+            raise ReducerError("Request must be a JSON object")
+        try:
+            if (
+                len(request) == 3
+                and request.get("op") == "add"
+                and "state" in request
+                and "values" in request
+            ):
+                encoded = _encode_add_request(request["state"], request["values"])
+            else:
+                encoded = _encode(request, sort_keys=False)
+        except DatabaseError as error:
+            raise ReducerError(str(error)) from error
+        return self._execute_encoded(encoded)
 
     def identity(self, reducer: str):
         return self.request({"op": "identity", "reducer": reducer})
