@@ -7,11 +7,14 @@ the 0.2.0 release also includes a receipt for its tested distributions.
 
 ## Unreleased
 
+## [0.5.2](https://github.com/255BITS/foldlitedb/releases/tag/v0.5.2) — 2026-12-03
+
 ### Python projection, stream paging, and JSON fast paths
 
 - Optimize `read_jsonl_page` (`src/foldlitedb/streams.py`) to compute the 256-byte SHA-256 boundary anchor once per page when `include_cursors=False` (and slice directly when line length `>= 256` with `include_cursors=True`), preserving bit-identical cursors and boundary validation.
 - Speed up finite JSON decoding/encoding (`src/foldlitedb/projection.py`, `src/foldlitedb/types.py`, `src/foldlitedb/streaming.py`, `src/foldlitedb/reducers/__init__.py`) with a module-level finite `JSONDecoder`/`scan_once` UTF-8 fast path in `load_json`, reusable thread-safe C `JSONEncoder` fast paths, inlined primitive leaf checks in `_validate_value`/`_clone_value`, UTF-8 decoding in `cursor_offset`, and unsorted fast validation for `Reducer.request` `add` batches.
 - Optimize `materialize_jsonl_view`, `RustReducer`, and external callback projections (`src/foldlitedb/projection.py`, `src/foldlitedb/database.py`, `src/foldlitedb/_callbacks.py`) with type-safe memoized key canonicalization, single-pass positioned contribution copy/byte-sizing, cached `RustReducer.identity()`, single-batch `RustReducer.add()` sizing, whole-page `cursor_position` checks, direct `_external_view_keys` lookup (skipping redundant pre-loop `read_groups`), off-event-loop page mapping (`asyncio.to_thread`), `limit=1024` delta-chain restore, trusted internal handoffs, and skipping redundant `.cache` rewrites on clean unchanged warm reopens.
+- Existing 0.5.0 and 0.5.1 logs, caches, and portable views remain directly compatible.
 
 ## 0.5.1
 
