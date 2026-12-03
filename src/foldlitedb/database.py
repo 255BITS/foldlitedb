@@ -41,6 +41,8 @@ from .types import (
     Row,
     Snapshot,
     SourceOrderError,
+    _ENCODE_TRANSPORT_ASCII,
+    _clone_trusted,
     _copy,
     _encode,  # noqa: F401 - re-exported for tests/helpers
     _json,
@@ -79,11 +81,14 @@ class RustReducer:
     order provide deterministic tie breaking for envelope positions.
     """
 
+    _stateless_native_reducer = True
+
     def __init__(self, name: str, *, runtime=None, positioned: bool = False):
         self.name = name
         self._runtime = runtime
         self._owns_runtime = runtime is None
         self.positioned = positioned
+        self._identity_cache = None
 
     @property
     def descriptor(self):
@@ -105,10 +110,13 @@ class RustReducer:
         except ReducerError as error:
             if self._owns_runtime and "trapped" in str(error):
                 self._runtime = Reducer()
+                self._identity_cache = None
             raise DatabaseError(str(error)) from error
 
     def identity(self):
-        return self._invoke(lambda rt: rt.identity(self.name))
+        if self._identity_cache is None:
+            self._identity_cache = self._invoke(lambda rt: rt.identity(self.name))
+        return _clone_trusted(self._identity_cache)
 
     def prepare(self, value, document: Document, ordinal: int):
         if self.positioned:
@@ -120,15 +128,23 @@ class RustReducer:
 
     def add(self, state, values):
         from .reducers import MAX_BATCH_VALUES, MAX_REQUEST_BYTES
+        if not isinstance(values, (list, tuple)):
+            values = list(values)
+        if not values:
+            return state
+        encode_ascii = _ENCODE_TRANSPORT_ASCII
+        if len(values) <= MAX_BATCH_VALUES:
+            single_batch = values if type(values) is list else list(values)
+            if len(encode_ascii({"op": "add", "state": state, "values": single_batch})) <= MAX_REQUEST_BYTES:
+                return self._invoke(lambda rt: rt.add(state, single_batch))
         batch = []
 
         def overhead(current):
-            return len(json.dumps({"op": "add", "state": current, "values": []},
-                                  allow_nan=False, separators=(",", ":"), ensure_ascii=True).encode())
+            return len(encode_ascii({"op": "add", "state": current, "values": []}))
 
         used = overhead(state)
         for value in values:
-            size = len(json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=True).encode())
+            size = len(encode_ascii(value))
             if batch and (len(batch) >= MAX_BATCH_VALUES or used + size + 1 > MAX_REQUEST_BYTES):
                 state = self._invoke(lambda rt, s=state, b=batch: rt.add(s, b))
                 batch = []
@@ -403,6 +419,11 @@ class Database:
         return bool(entry is not None and entry.external_descriptor_matches)
 
     @_synchronized
+    def _external_view_keys(self, name: str) -> set[str]:
+        entry = self._views.get(name)
+        return set(entry.states) if entry is not None else set()
+
+    @_synchronized
     def _call(self, request):
         engine = self._engine
         if engine is None:
@@ -587,8 +608,10 @@ class Database:
         orig_key: Any,
         vals: list[Any],
         sequence: int,
+        *,
+        _trusted: bool = False,
     ) -> None:
-        reduce_view_group(self, view_name, canon_key, orig_key, vals, sequence)
+        reduce_view_group(self, view_name, canon_key, orig_key, vals, sequence, _trusted=_trusted)
 
     def _finalize_view_group(self, view_name: str, canon_key: str):
         return finalize_view_group(self, view_name, canon_key)
@@ -600,8 +623,10 @@ class Database:
         pending_emissions: dict[str, tuple[Any, list[Any]] | tuple[Any, list[Any], int]],
         checkpoint: int,
         replay: Any,
+        *,
+        _trusted: bool = False,
     ) -> None:
-        commit_projection_suffix(self, view_name, pending_emissions, checkpoint, replay)
+        commit_projection_suffix(self, view_name, pending_emissions, checkpoint, replay, _trusted=_trusted)
 
     def preview(self, payload: Any) -> list[dict[str, Any]]:
         """Map one payload to ``{key, value}`` emissions without writing."""
@@ -651,7 +676,7 @@ class Database:
                 loaded_warm = False
                 if saved is not None and saved.get("descriptor") == descriptor:
                     try:
-                        entry.states = self._restore_callback_groups(saved)
+                        entry.states = self._restore_callback_groups(saved, _trusted=True)
                         coverage = saved["sequence"]
                         # Coverage must be a real boundary in this native generation.
                         self._call({"op": "document_batches", "since": coverage})
@@ -674,8 +699,8 @@ class Database:
             raise
         return view.version
 
-    def _restore_callback_groups(self, checkpoint):
-        return restore_callback_groups(self, checkpoint)
+    def _restore_callback_groups(self, checkpoint, *, _trusted: bool = False):
+        return restore_callback_groups(self, checkpoint, _trusted=_trusted)
 
     def _replay_callbacks(self, names, coverage=0, *, cursor=None, initial=None):
         return replay_callbacks(self, names, coverage, cursor=cursor, initial=initial)

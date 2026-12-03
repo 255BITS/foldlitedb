@@ -172,6 +172,8 @@ def reduce_view_group(
     orig_key: Any,
     vals: list[Any],
     sequence: int,
+    *,
+    _trusted: bool = False,
 ) -> None:
     if not vals:
         return
@@ -180,21 +182,28 @@ def reduce_view_group(
     view = entry.view
     if canon_key is None:
         canon_key, orig_key = db._canonical_key(orig_key)
-    else:
+    elif not _trusted:
         orig_key = _copy(orig_key)
     state_map = entry.states
+    reducer = view.reducer
+    is_stateless_native = bool(type(reducer).__dict__.get("_stateless_native_reducer", False))
     evaluating = db._callback_evaluating
     db._callback_evaluating = True
     try:
-        copied_vals = [_copy(value) for value in vals]
+        copied_vals = vals if _trusted else [_copy(value) for value in vals]
         existing = state_map.get(canon_key)
         if existing is not None:
-            new_state = view.reducer.add(_clone_trusted(existing[1]), copied_vals)
+            current = existing[1] if is_stateless_native else _clone_trusted(existing[1])
+            new_state = reducer.add(current, copied_vals)
         else:
-            new_state = view.reducer.add(_copy(view.reducer.identity()), copied_vals)
+            initial = reducer.identity()
+            if not is_stateless_native:
+                initial = _copy(initial)
+            new_state = reducer.add(initial, copied_vals)
     finally:
         db._callback_evaluating = evaluating
-    state_map[canon_key] = (orig_key, _copy(new_state), _MISSING, sequence)
+    stored_state = new_state if is_stateless_native else _copy(new_state)
+    state_map[canon_key] = (orig_key, stored_state, _MISSING, sequence)
     entry.dirty = True
     if entry.dirty_keys is None:
         entry.dirty_keys = set()
@@ -221,10 +230,12 @@ def commit_projection_suffix(
     pending_emissions: dict[str, tuple[Any, list[Any]] | tuple[Any, list[Any], int]],
     checkpoint: int,
     replay: Any,
+    *,
+    _trusted: bool = False,
 ) -> None:
     for canon_key, pending in pending_emissions.items():
         orig_key, vals = pending[0], pending[1]
-        db._reduce_view_group(view_name, canon_key, orig_key, vals, checkpoint)
+        db._reduce_view_group(view_name, canon_key, orig_key, vals, checkpoint, _trusted=_trusted)
     records = [
         {
             "id": str(checkpoint),
@@ -266,16 +277,22 @@ def commit_projection_suffix(
     entry.delta_count = (entry.delta_count + 1) if write_delta else 0
 
 
-def restore_callback_groups(db: Any, checkpoint: dict[str, Any]):
+def restore_callback_groups(db: Any, checkpoint: dict[str, Any], *, _trusted: bool = False):
     raw_groups = checkpoint["groups"]
     if not raw_groups:
         return {}
     canonicalized = db._canonical_keys([item["key"] for item in raw_groups])
     states = {}
-    for (canon_key, key), item in zip(canonicalized, raw_groups, strict=True):
-        if canon_key in states:
-            raise DatabaseError("Callback checkpoint repeats a group key")
-        states[canon_key] = (key, _copy(item["state"]), _copy(item["result"]), item["sequence"])
+    if _trusted:
+        for (canon_key, key), item in zip(canonicalized, raw_groups, strict=True):
+            if canon_key in states:
+                raise DatabaseError("Callback checkpoint repeats a group key")
+            states[canon_key] = (key, item["state"], item["result"], item["sequence"])
+    else:
+        for (canon_key, key), item in zip(canonicalized, raw_groups, strict=True):
+            if canon_key in states:
+                raise DatabaseError("Callback checkpoint repeats a group key")
+            states[canon_key] = (key, _copy(item["state"]), _copy(item["result"]), item["sequence"])
     return states
 
 
@@ -287,9 +304,9 @@ def restore_external_projection(db: Any, view_name: str, descriptor: dict[str, A
     if latest.payload.get("descriptor") != descriptor:
         return False, {}, 0
     if not latest.payload.get("delta", False):
-        return True, db._restore_callback_groups(latest.payload), 0
+        return True, db._restore_callback_groups(latest.payload, _trusted=True), 0
     chain = []
-    for doc in db.documents():
+    for doc in db.documents(limit=1024):
         if doc.source != source_name or doc.position > watermark:
             continue
         if not isinstance(doc.payload, dict) or doc.payload.get("descriptor") != descriptor:
@@ -301,9 +318,9 @@ def restore_external_projection(db: Any, view_name: str, descriptor: dict[str, A
             chain.append(doc.payload)
     if not chain or chain[0].get("delta", False):
         return False, {}, 0
-    states = db._restore_callback_groups(chain[0])
+    states = db._restore_callback_groups(chain[0], _trusted=True)
     for delta_payload in chain[1:]:
-        states.update(db._restore_callback_groups(delta_payload))
+        states.update(db._restore_callback_groups(delta_payload, _trusted=True))
     return True, states, len(chain) - 1
 
 

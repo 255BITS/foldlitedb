@@ -17,7 +17,8 @@ def cursor_offset(cursor):
     if not isinstance(cursor, str) or len(cursor) > 4096:
         raise ValueError('Invalid stream cursor')
     try:
-        data = json.loads(base64.b64decode(cursor.encode('ascii'), altchars=b'-_', validate=True))
+        raw = base64.b64decode(cursor.encode('ascii'), altchars=b'-_', validate=True)
+        data = json.loads(raw.decode('utf-8'))
         offset = data['offset']
         if type(offset) is not int or offset < 0:
             raise ValueError('Invalid stream offset')

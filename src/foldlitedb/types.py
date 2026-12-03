@@ -3,10 +3,56 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import json.encoder as _json_encoder
 import math
 from typing import Any
 
 _MAX_SAFE_INT = 9_007_199_254_740_992  # 2**53
+
+
+def _build_fast_encoder(*, sort_keys: bool, ensure_ascii: bool):
+    """Build a reusable, thread-safe JSON serializer avoiding per-call encoder setup."""
+    encoder = json.JSONEncoder(
+        sort_keys=sort_keys,
+        separators=(",", ":"),
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+    )
+    c_make = getattr(_json_encoder, "c_make_encoder", None)
+    if c_make is None:
+        return encoder.encode
+    str_encoder = (
+        _json_encoder.encode_basestring_ascii
+        if ensure_ascii
+        else _json_encoder.encode_basestring
+    )
+    # markers=None keeps the C encoder completely stateless/thread-safe; cycles
+    # hit CPython's C recursion guard and are normalized to ValueError below.
+    c_iter = c_make(
+        None,
+        encoder.default,
+        str_encoder,
+        None,
+        ":",
+        ",",
+        sort_keys,
+        False,
+        False,
+    )
+
+    def _encode_fast(value: Any) -> str:
+        try:
+            return "".join(c_iter(value, 0))
+        except RecursionError as exc:
+            raise ValueError("Circular reference detected") from exc
+
+    return _encode_fast
+
+
+_ENCODE_CANONICAL_ASCII = _build_fast_encoder(sort_keys=True, ensure_ascii=True)
+_ENCODE_CANONICAL_UTF8 = _build_fast_encoder(sort_keys=True, ensure_ascii=False)
+_ENCODE_TRANSPORT_UTF8 = _build_fast_encoder(sort_keys=False, ensure_ascii=False)
+_ENCODE_TRANSPORT_ASCII = _build_fast_encoder(sort_keys=False, ensure_ascii=True)
 
 
 class DatabaseError(ValueError):
@@ -31,13 +77,7 @@ class GenerationMismatch(DatabaseError):
 
 def _canonical_json(value: Any, *, ensure_ascii: bool = False) -> str:
     """Serialize finite JSON deterministically with sorted object keys."""
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=ensure_ascii,
-        allow_nan=False,
-    )
+    return _ENCODE_CANONICAL_ASCII(value) if ensure_ascii else _ENCODE_CANONICAL_UTF8(value)
 
 
 def _check_dict_keys(item: Any) -> None:
@@ -77,13 +117,7 @@ def _json(value: Any) -> str:
 def _transport_json(value: Any) -> str:
     """Serialize an already-validated transport request envelope without sorting keys."""
     try:
-        return json.dumps(
-            value,
-            sort_keys=False,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+        return _ENCODE_TRANSPORT_UTF8(value)
     except (TypeError, ValueError, RecursionError) as error:
         raise DatabaseError(f"Expected finite JSON values: {error}") from error
 
@@ -129,24 +163,50 @@ def _validate_value(item: Any, depth: int, max_depth: int) -> None:
     if item is None or t is bool:
         return
     if t is dict:
-        next_depth = depth + 1
-        for key, child in item.items():
+        if item:
+            next_depth = depth + 1
             if next_depth > max_depth:
                 raise DatabaseError("Portable JSON nesting exceeds 64")
-            kt = type(key)
-            if kt is str:
-                if not key.isascii():
+            for key, child in item.items():
+                kt = type(key)
+                if kt is str:
+                    if not key.isascii():
+                        _check_str(key)
+                elif isinstance(key, str):
                     _check_str(key)
-            elif isinstance(key, str):
-                _check_str(key)
-            else:
-                raise DatabaseError("JSON object keys must be strings")
-            _validate_value(child, next_depth, max_depth)
+                else:
+                    raise DatabaseError("JSON object keys must be strings")
+                ct = type(child)
+                if ct is str:
+                    if not child.isascii():
+                        _check_str(child)
+                elif ct is int:
+                    if not (-_MAX_SAFE_INT <= child <= _MAX_SAFE_INT):
+                        _check_exact_int(child)
+                elif ct is float:
+                    if not math.isfinite(child):
+                        raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
+                elif child is not None and ct is not bool:
+                    _validate_value(child, next_depth, max_depth)
         return
     if t is list or t is tuple:
-        next_depth = depth + 1
-        for child in item:
-            _validate_value(child, next_depth, max_depth)
+        if item:
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise DatabaseError("Portable JSON nesting exceeds 64")
+            for child in item:
+                ct = type(child)
+                if ct is str:
+                    if not child.isascii():
+                        _check_str(child)
+                elif ct is int:
+                    if not (-_MAX_SAFE_INT <= child <= _MAX_SAFE_INT):
+                        _check_exact_int(child)
+                elif ct is float:
+                    if not math.isfinite(child):
+                        raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
+                elif child is not None and ct is not bool:
+                    _validate_value(child, next_depth, max_depth)
         return
     if isinstance(item, int):
         _check_exact_int(item)
@@ -177,13 +237,7 @@ def _validate_value(item: Any, depth: int, max_depth: int) -> None:
 def _encode(value: Any, *, max_depth: int = 64, sort_keys: bool = True) -> str:
     try:
         _validate_value(value, 0, max_depth)
-        return json.dumps(
-            value,
-            sort_keys=sort_keys,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+        return _ENCODE_CANONICAL_UTF8(value) if sort_keys else _ENCODE_TRANSPORT_UTF8(value)
     except DatabaseError:
         raise
     except RecursionError as error:
@@ -211,25 +265,67 @@ def _clone_value(item: Any, depth: int, max_depth: int) -> Any:
     if item is None or t is bool:
         return item
     if t is list or t is tuple:
+        if not item:
+            return []
         next_depth = depth + 1
-        return [_clone_value(child, next_depth, max_depth) for child in item]
+        if next_depth > max_depth:
+            raise DatabaseError("Portable JSON nesting exceeds 64")
+        out_list: list[Any] = []
+        append = out_list.append
+        for child in item:
+            ct = type(child)
+            if ct is str:
+                if not child.isascii():
+                    _check_str(child)
+                append(child)
+            elif ct is int:
+                if not (-_MAX_SAFE_INT <= child <= _MAX_SAFE_INT):
+                    _check_exact_int(child)
+                append(child)
+            elif ct is float:
+                if not math.isfinite(child):
+                    raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
+                append(child)
+            elif child is None or ct is bool:
+                append(child)
+            else:
+                append(_clone_value(child, next_depth, max_depth))
+        return out_list
     if t is dict:
+        if not item:
+            return {}
         next_depth = depth + 1
+        if next_depth > max_depth:
+            raise DatabaseError("Portable JSON nesting exceeds 64")
         out: dict[str, Any] = {}
         for key, child in item.items():
-            if next_depth > max_depth:
-                raise DatabaseError("Portable JSON nesting exceeds 64")
             kt = type(key)
             if kt is str:
                 if not key.isascii():
                     _check_str(key)
-                out[key] = _clone_value(child, next_depth, max_depth)
+                plain_key = key
             elif isinstance(key, str):
                 plain_key = str(key)
                 _check_str(plain_key)
-                out[plain_key] = _clone_value(child, next_depth, max_depth)
             else:
                 raise DatabaseError("JSON object keys must be strings")
+            ct = type(child)
+            if ct is str:
+                if not child.isascii():
+                    _check_str(child)
+                out[plain_key] = child
+            elif ct is int:
+                if not (-_MAX_SAFE_INT <= child <= _MAX_SAFE_INT):
+                    _check_exact_int(child)
+                out[plain_key] = child
+            elif ct is float:
+                if not math.isfinite(child):
+                    raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
+                out[plain_key] = child
+            elif child is None or ct is bool:
+                out[plain_key] = child
+            else:
+                out[plain_key] = _clone_value(child, next_depth, max_depth)
         return out
     if isinstance(item, int):
         plain_int = int(item)
