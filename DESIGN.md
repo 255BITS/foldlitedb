@@ -223,6 +223,24 @@ unchanged. Existing 0.2.0 caches reconstruct the derived query index on load,
 preserving snapshot/change cursors and computation sequence allocation. A fresh
 query is required for an old paused query traversal; no log migration is needed.
 
+`changes` accepts only `since` and `limit`. A snapshot cursor describes the
+whole database at that position, regardless of the query selector.
+`filtered_changes` explicitly requires a selector and follows the live sequence
+from zero, a snapshot, or an ordinary change cursor. Every returned cursor
+wraps a normal position with a format tag and a SHA-256 digest of the canonical
+query selector and inclusive flags. This keeps the cursor small and detects a
+changed selector even when polling again after a complete page. Only
+`filtered_changes` with the same selector accepts this cursor. The application
+must enforce access policy independently. A client can supply its own keys or
+construct a cursor, and sequence gaps or scan counts can reveal activity.
+
+Both hosts binary-search per-key versions for exact keys. Ranges and prefixes
+seek the global history by sequence and check each key in that order. A page
+stops at `limit` matching rows or `scan_limit` inspected versions. Its cursor
+points at the last inspected version while more work remains. At exhaustion it
+advances to the current database sequence, including documents with no group
+updates. No new data is written to the log or checkpoint.
+
 `rows()` and `documents()` pin their prefix on first iteration and release the
 engine between pages. No lock spans a yield into application code. The persistent
 file's ownership lock is retained for the database lifetime. Cursors are local

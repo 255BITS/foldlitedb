@@ -366,10 +366,10 @@ pub(crate) fn document_value(document: &Document) -> Value {
     json!({"id":record.id,"source":record.source,"position":record.position,"payload":record.payload,"sequence":document.sequence})
 }
 
-pub(crate) fn version_value(version: &Version) -> Result<Value> {
+pub(crate) fn version_key(version: &Version) -> Result<QueryKey> {
     let mut key: Value = serde_json::from_str(&version.key).map_err(|_| "Invalid retained key")?;
     normalize_json_numbers(&mut key);
-    Ok(version_value_with_key(&key, version))
+    Ok(QueryKey(key))
 }
 
 pub(crate) fn version_value_with_key(key: &Value, version: &Version) -> Value {

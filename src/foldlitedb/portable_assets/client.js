@@ -20,13 +20,24 @@
    same selection and returned cursor/after; page size may change. Keys sort by
    JSON type and value, with numeric numbers and Unicode scalar string order.
    Document pages accept {limit,cursor,after}; changes accepts a prior cursor
-   and {limit}. Cursors belong to one worker and one module.
+   and {limit}. filteredChanges(since, options) requires a query selector and
+   accepts {limit,scan_limit}. Resume with the same selector and returned cursor,
+   even after an empty page, until complete. Cursors belong to one worker and
+   one module.
    Storage is in memory: export before closing/reloading. */
 import {databaseRequestJSON} from './host.js';
 import {DatabaseError, deserializeError} from './errors.js';
 export {DatabaseError, DocumentConflict, SourceOrderError, CursorExpired} from './errors.js';
 
 const encoder = new TextEncoder();
+const jsonBytes = value => encoder.encode(JSON.stringify(value)).length;
+function requestBytes(request) {
+  if (request.op !== 'filtered_changes') return jsonBytes(request);
+  // Reserve space for a returned cursor, even on a first request from zero.
+  const {since, ...fields} = request;
+  const cursorBytes = since === undefined ? 0 : ',"since":'.length + jsonBytes(since);
+  return jsonBytes(fields) + Math.max(256, cursorBytes);
+}
 
 export class BrowserDatabase {
   static async connect(options = {}) {
@@ -71,7 +82,9 @@ export class BrowserDatabase {
   request(request) {
     try {
       databaseRequestJSON(request);
-      if (encoder.encode(JSON.stringify(request)).length > 4 * 1024 * 1024) throw new DatabaseError('Browser request exceeds 4 MiB');
+      if ((request.op === 'changes' || request.op === 'filtered_changes') && Object.hasOwn(request, 'id'))
+        throw new DatabaseError(`Unsupported option id for ${request.op}`);
+      if (requestBytes(request) > 4 * 1024 * 1024) throw new DatabaseError('Browser request exceeds 4 MiB');
     } catch (error) { return Promise.reject(error instanceof DatabaseError ? error : new DatabaseError(error.message)); }
     return this._call(structuredClone(request));
   }
@@ -108,6 +121,7 @@ export class BrowserDatabase {
     return rows;
   }
   changes(since = 0, options = {}) { return this.request({...options, op: 'changes', since}); }
+  filteredChanges(since = 0, options = {}) { return this.request({...options, op: 'filtered_changes', since}); }
   export() { return this.request({op: 'export'}); }
   stats() { return this.request({op: 'stats'}); }
   replay() { return this.request({op: 'replay'}); }

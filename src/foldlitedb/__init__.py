@@ -6,6 +6,7 @@ from .types import (
     DatabaseError,
     Document,
     DocumentConflict,
+    FilteredChangePage,
     GenerationMismatch,
     IngestResult,
     Row,
@@ -21,7 +22,7 @@ __version__ = "0.6.0"
 
 __all__ = [
     "ChangePage", "CursorExpired", "Database", "DatabaseError", "Document",
-    "DocumentConflict", "GenerationMismatch", "IngestResult", "OrderedFold",
+    "DocumentConflict", "FilteredChangePage", "GenerationMismatch", "IngestResult", "OrderedFold",
     "PortableDatabase", "PortableView", "Row", "RustReducer",
     "Snapshot", "SourceOrderError", "View", "portable_assets",
 ]
