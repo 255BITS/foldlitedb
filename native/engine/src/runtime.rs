@@ -1,6 +1,5 @@
 //! Import-free ABI-v1 Wasm execution with bounded memory, input, output and fuel.
 use crate::{
-    json::integer_is_exact_double,
     wasm::{compile_module, new_store},
     MAX_JSON_DEPTH,
 };
@@ -206,6 +205,7 @@ impl Runtime {
             return Err("Wasm output buffer must be in bounds and disjoint from input".into());
         }
         let output = &memory.data(&store)[output_ptr..output_ptr + output_len];
+        validate_guest_integers(output)?;
         let mut envelope: Value = serde_json::from_slice(output)
             .map_err(|e| format!("Invalid Wasm response JSON: {e}"))?;
         if op == "reduce_groups" {
@@ -377,17 +377,65 @@ fn validate_group_response(envelope: &Value) -> Result<(), String> {
     Ok(())
 }
 
-// Guests have JavaScript number semantics, and JavaScript-style serializers
-// (JSON.stringify, the AssemblyScript SDK) spell some integral doubles above
-// 2^53 as their shortest round-trip decimal, e.g. 1e18 + 128 as
-// 1000000000000000100. That spelling denotes a double and is accepted. Any
-// other inexact integer, such as 9007199254740993 from 64-bit integer
-// arithmetic, cannot come from a double and would otherwise be silently rounded.
-fn guest_integer_is_double(number: &serde_json::Number) -> bool {
-    integer_is_exact_double(number)
-        || number
-            .as_f64()
-            .is_some_and(|value| ryu_js::Buffer::new().format_finite(value) == number.to_string())
+// serde_json converts integers outside i64/u64 to doubles, losing the spelling
+// needed to distinguish a JS round-trip representation from a rounded integer.
+// Check the original tokens and leave syntax validation to serde_json.
+fn validate_guest_integers(raw: &[u8]) -> Result<(), String> {
+    let mut at = 0;
+    while at < raw.len() {
+        match raw[at] {
+            b'"' => {
+                at += 1;
+                while let Some(&byte) = raw.get(at) {
+                    at += 1;
+                    match byte {
+                        b'"' => break,
+                        b'\\' => at += 1,
+                        _ => {}
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = at;
+                at += usize::from(raw[at] == b'-');
+                let digits = at;
+                while raw.get(at).is_some_and(u8::is_ascii_digit) {
+                    at += 1;
+                }
+                if matches!(raw.get(at), Some(b'.' | b'e' | b'E')) {
+                    // Fraction and exponent forms already denote doubles.
+                    while matches!(
+                        raw.get(at),
+                        Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                    ) {
+                        at += 1;
+                    }
+                    continue;
+                }
+                if at - digits < 16 {
+                    continue;
+                }
+                if at - digits > 309 {
+                    return Err("Wasm response JSON numbers must be finite".into());
+                }
+                let token = std::str::from_utf8(&raw[start..at]).expect("ASCII digits");
+                let number = token.parse::<f64>().map_err(|e| e.to_string())?;
+                // Fixed precision spells the exact integral double even beyond
+                // u128. JS serializers can instead emit its shortest decimal.
+                if !number.is_finite()
+                    || (ryu_js::Buffer::new().format_finite(number) != token
+                        && format!("{number:.0}") != token)
+                {
+                    return Err(format!(
+                        "Wasm response JSON integer {token} is not exactly representable as an \
+                         IEEE-754 double; views must emit double-valued numbers or strings"
+                    ));
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    Ok(())
 }
 
 // Match the browser finiteJSON depth convention: the envelope starts at zero,
@@ -401,12 +449,6 @@ fn validate_response_json(value: &Value, depth: usize) -> Result<(), String> {
     match value {
         Value::Number(number) if !number.as_f64().is_some_and(f64::is_finite) => {
             return Err("Wasm response JSON numbers must be finite".into());
-        }
-        Value::Number(number) if !guest_integer_is_double(number) => {
-            return Err(format!(
-                "Wasm response JSON integer {number} is not exactly representable as an \
-                 IEEE-754 double; views must emit double-valued numbers or strings"
-            ));
         }
         Value::Array(values) => {
             for value in values {

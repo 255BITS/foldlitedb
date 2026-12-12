@@ -218,8 +218,6 @@ function memoryLimits(binary) {
   if (!found) throw new ViewError('View must declare a bounded memory');
 }
 
-const MIN_I64 = -9223372036854775808n;
-const MAX_U64 = 18446744073709551615n;
 function validateGuestIntegers(text) {
   let at = 0;
   while (at < text.length) {
@@ -249,14 +247,15 @@ function validateGuestIntegers(text) {
         if (at < text.length && (text.charCodeAt(at) === 0x2b || text.charCodeAt(at) === 0x2d)) at++;
         while (at < text.length && text.charCodeAt(at) >= 0x30 && text.charCodeAt(at) <= 0x39) at++;
       }
-      if (!isFloat && at - start >= 16) {
+      const digits = at - start - (ch === 0x2d ? 1 : 0);
+      if (!isFloat && digits >= 16) {
+        // A finite double has at most 309 integer digits. Bound BigInt work
+        // before comparing the exact value and the shortest JS spelling.
+        if (digits > 309) throw new ViewError('Wasm response JSON numbers must be finite');
         const token = text.slice(start, at);
-        const exact = BigInt(token);
-        if (exact >= MIN_I64 && exact <= MAX_U64) {
-          const num = Number(token);
-          if (!Number.isFinite(num) || (BigInt(num) !== exact && String(num) !== token)) {
-            throw new ViewError(`Wasm response JSON integer ${token} is not exactly representable as an IEEE-754 double; views must emit double-valued numbers or strings`);
-          }
+        const num = Number(token);
+        if (!Number.isFinite(num) || (String(num) !== token && BigInt(num) !== BigInt(token))) {
+          throw new ViewError(`Wasm response JSON integer ${token} is not exactly representable as an IEEE-754 double; views must emit double-valued numbers or strings`);
         }
       }
       continue;
@@ -317,8 +316,8 @@ export class ViewModule {
       if (!Number.isInteger(output) || output < 0 || output + MAX_REQUEST_BYTES > this.exports.memory.buffer.byteLength || !(pointer + MAX_REQUEST_BYTES <= output || output + MAX_REQUEST_BYTES <= pointer)) throw new ViewError('View output buffer must be bounded and disjoint from input');
       if (this.exports.memory.buffer.byteLength > MAX_MEMORY_BYTES) throw new ViewError('View memory exceeds 16 MiB');
       const rawResponse = decoder.decode(new Uint8Array(this.exports.memory.buffer, output, length));
-      envelope = JSON.parse(rawResponse);
       validateGuestIntegers(rawResponse);
+      envelope = JSON.parse(rawResponse);
       if (request.op === 'reduce_groups' && Array.isArray(envelope?.ok?.groups)) {
         for (const group of envelope.ok.groups) {
           if (Object.hasOwn(group, 'identity')) finiteJSON(group.identity, 1);

@@ -13,6 +13,9 @@ pub(crate) fn compile_module(bytes: &[u8], import_error: &str) -> Result<(Engine
     }
     let mut config = Config::default();
     config.consume_fuel(true);
+    // Lazy translation charges compilation to whichever request first calls
+    // each guest function. Replay must have the same budget as live ingestion.
+    config.compilation_mode(wasmi::CompilationMode::Eager);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, bytes).map_err(|e| format!("Invalid Wasm module: {e}"))?;
     if module.imports().next().is_some() {
@@ -42,4 +45,30 @@ pub(crate) fn new_store(engine: &Engine, fuel: u64) -> Result<Store<StoreLimits>
     store.limiter(|limits| limits);
     store.set_fuel(fuel).map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_and_repeated_calls_pay_the_same_fuel_on_fresh_stores() {
+        let bytes = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1 1)
+                (func (export "input_ptr") (result i32) i32.const 42))"#,
+        )
+        .unwrap();
+        let (engine, module) = compile_module(&bytes, "unexpected imports").unwrap();
+        let run = || {
+            let mut store = new_store(&engine, 1_000_000).unwrap();
+            let instance = wasmi::Instance::new(&mut store, &module, &[]).unwrap();
+            let input_ptr = instance
+                .get_typed_func::<(), i32>(&store, "input_ptr")
+                .unwrap();
+            assert_eq!(input_ptr.call(&mut store, ()).unwrap(), 42);
+            store.get_fuel().unwrap()
+        };
+        assert_eq!(run(), run());
+    }
 }

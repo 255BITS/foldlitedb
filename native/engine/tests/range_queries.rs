@@ -47,6 +47,36 @@ fn engine() -> Engine {
 }
 
 #[test]
+fn reordered_object_members_preserve_identity_replay_and_exact_queries() {
+    let original = json!({"a": 10, "b": 0});
+    let reordered = json!({"b": 0, "a": 10});
+    assert_eq!(canonical_json(&reordered).unwrap(), r#"{"a":10,"b":0}"#);
+    assert_eq!(compare_json_keys(&original, &reordered), Ordering::Equal);
+
+    // U+10000 precedes U+E000 in UTF-16 canonical names. Query collation
+    // compares U+E000 first, so its value decides the order below.
+    let left = json!({"\u{e000}": 1, "\u{10000}": 2});
+    let right = json!({"\u{10000}": 1, "\u{e000}": 2});
+    assert_eq!(
+        canonical_json(&left).unwrap(),
+        "{\"\u{10000}\":2,\"\u{e000}\":1}"
+    );
+    assert_eq!(compare_json_keys(&left, &right), Ordering::Less);
+
+    let mut engine = Engine::open(":memory:", &module()).unwrap();
+    let request =
+        |key: &Value| json!({"op":"ingest","documents":[{"id":"d","payload":{"nested":[key]}}]});
+    assert_eq!(execute(&mut engine, request(&original))["inserted"], 1);
+    assert_eq!(execute(&mut engine, request(&reordered))["replayed"], 1);
+    for key in [&original, &reordered] {
+        assert_eq!(
+            query_keys(&mut engine, json!({"key":key})),
+            json!([original])
+        );
+    }
+}
+
+#[test]
 fn portable_json_collation_uses_types_numbers_compound_keys_and_unicode_scalars() {
     let fixture = fixture();
     let keys = fixture["keys"].as_array().unwrap();

@@ -34,6 +34,11 @@ is a log file; `.cache` and `.lock` siblings hold an optional cache checkpoint a
 an operating-system lock. One active owner may open a persistent log. `:memory:`
 uses the same computation without persistent files or durable acknowledgements.
 
+The engine resolves file paths at open or migration time. Later directory
+changes cannot redirect sidecars or migration cleanup. On Unix, new log files
+and cache replacements are limited to owner read/write access. A replacement
+also respects stricter permissions on the log and prior cache.
+
 New logs use FOLDLOG2 with an identity, payload checksums, and a persisted
 predecessor digest in every batch frame. Omitted, reordered, and cross-log
 spliced unchanged frames fail verification. Complete final-suffix removal needs
@@ -52,7 +57,8 @@ checkpoints while reads continue. `Engine::writer_poisoned()` and the
 `log.writer_poisoned` stat report this so applications can surface health and
 reopen.
 
-Opening verifies the complete log. An incomplete final frame can be discarded
+Opening verifies the complete log. A writable reopen syncs nonempty verified
+logs before a retry can be acknowledged as an existing batch. An incomplete final frame can be discarded
 as an interrupted append. A complete frame with corrupt checksums or invalid
 content is an error; the engine does not skip committed source data. Frame size
 is bounded to 8 MiB. The ordinary map-request limit is smaller and often limits a
@@ -160,13 +166,14 @@ Rust crate exports them (`ABI_BUFFER_BYTES`, `MAX_BATCH_DOCUMENTS`,
 `MAX_SAFE_INTEGER`) so embedding applications can pre-validate, and a limit error
 names the operation, the size, and the limit rather than a host-specific API.
 
-Native execution uses Wasmi 2.0 stable fuel accounting. Each portable operation,
+Native execution uses Wasmi 2.0.6 with eager compilation so first and
+repeated calls on fresh stores pay the same guest fuel cost. Each portable operation,
 including module startup, receives 500 million fuel units; bundled numeric
 reducers retain their configurable 50 million-unit default per request and
 50 million-unit startup budget. These units count input Wasm operations and
 cannot be compared directly with budgets from Wasmi 0.47.2. A 249,882-byte map
-request containing 1024 metrics with padding consumed 423,077,088 units in the
-calibration fixture. The bounded portable budget admits that fixture; arbitrary
+request containing 1024 metrics with padding consumed 348,731,825 units in the
+[calibration fixture](https://github.com/255BITS/foldlitedb/blob/master/reports/wasmi-2.0-calibration-0.6.0.json). The bounded portable budget admits that fixture; arbitrary
 views and inputs can still exhaust fuel before reaching other limits. Numeric
 reducer instances remain poisoned after exhaustion and must be replaced.
 
@@ -184,7 +191,8 @@ addition is not associative, so arbitrary merge trees can change rounding.
 ## Reads and cursor generations
 
 A snapshot identifies a database generation, module digest, and committed
-sequence. Bounded pages retain a stable prefix while ingestion continues. Change
+sequence at a complete batch boundary. A change cursor within a batch
+can resume changes but cannot identify a snapshot. Bounded pages retain a stable prefix while ingestion continues. Change
 pages return complete resulting key states after a cursor, coalesced per key
 within each batch. Zero-emission documents still advance progress. Sequence is
 not a document count: inserted documents and changed group states allocate it.
@@ -246,6 +254,11 @@ preparations from committing after another mutation. Only a successful append
 publishes the staged callbacks and native state. Callbacks must be deterministic,
 must not mutate the database, and run as trusted Python without Wasm isolation.
 
+Each emission captures its key before the mapper resumes. Callback state is
+normalized to the persisted numeric representation and sorted object keys at
+each step. A versioned signature captures typed references before normalization,
+so changing a boolean to a number invalidates the callback checkpoint and cursor.
+
 Ordinary callback state is a descriptor-bound disposable native cache. Cached
 coverage is an original batch boundary. Reopen recovers any missing suffix in
 original order and batch boundaries; cache loss or a changed descriptor replays
@@ -259,8 +272,9 @@ External JSONL projections are different only in source ownership: the external
 stream is authoritative, and the compact projection log stores descriptor-bound
 progress and grouped state together. It cannot reconstruct external documents
 from its own cache. A source generation or view/reducer/reference change rereads
-the external source. This contract is explicit rather than treating consumed
-progress as valid independently of its derived state.
+the external source. The materializer verifies the projection marker and
+every cursor/checkpoint pair while holding ownership locks before it can
+replace an obsolete projection. An unmarked or mixed log requires a fresh path.
 
 Sources beginning with _ are reserved metadata, retained/exported/replayed and
 advancing source progress while excluded from view computation in both hosts.

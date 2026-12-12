@@ -11,9 +11,9 @@ def _json(value):
     return _canonical_json(value, ensure_ascii=True)
 
 
-def cursor_offset(cursor):
+def _cursor_fields(cursor):
     if cursor is None:
-        return 0
+        return {'offset': 0}
     if not isinstance(cursor, str) or len(cursor) > 4096:
         raise ValueError('Invalid stream cursor')
     try:
@@ -22,9 +22,13 @@ def cursor_offset(cursor):
         offset = data['offset']
         if type(offset) is not int or offset < 0:
             raise ValueError('Invalid stream offset')
-        return offset
+        return data
     except (ValueError, TypeError, KeyError, UnicodeError) as exc:
         raise ValueError('Invalid stream cursor') from exc
+
+
+def cursor_offset(cursor):
+    return _cursor_fields(cursor)['offset']
 
 
 def sse(event, value):
@@ -120,6 +124,8 @@ async def stream_events(read_page, subscriber, watermarks, *, stream_id, cursor=
     Register the subscriber and snapshot watermarks synchronously before calling
     this generator. Duplicate queued suffix documents are skipped at the same
     application cursor. Queue overflow and replay limits are explicit gap frames.
+    The reader validates the original watermark before replay. JSONL file
+    identities and boundary anchors on replay cursors must match the snapshot.
     The caller owns unregistration and application metadata construction.
     """
     try:
@@ -129,24 +135,46 @@ async def stream_events(read_page, subscriber, watermarks, *, stream_id, cursor=
         if cursor is not None:
             if stream_id not in watermarks:
                 raise ValueError('Cannot replay a missing stream')
-            target = cursor_offset(watermarks[stream_id])
-            if cursor_offset(cursor) > target:
-                # Indexer is behind the acknowledged client. Wait for the
-                # shared tail; do not invent a reduced state or lose its suffix.
-                target = cursor_offset(cursor)
+            watermark = watermarks[stream_id]
+            snapshot = _cursor_fields(watermark)
+            target = snapshot['offset']
+            bound_file = snapshot.get('file')
+            target_anchor = snapshot.get('anchor')
             replay = cursor
+            offset = cursor_offset(replay)
             replay_count = 0
-            while cursor_offset(replay) < target:
+            if watermark is not None and watermark != replay and not subscriber.closed:
+                # A cursor from before file creation may be unbound. Validate
+                # the actual snapshot before it can be replaced by replay data.
+                await asyncio.to_thread(read_page, stream_id, watermark, limit=1)
+            while offset < target:
                 if subscriber.closed:
                     while not subscriber.queue.empty():
                         yield await subscriber.get()
                     return
-                frames, cursors, page = await asyncio.to_thread(read_page, stream_id, replay)
-                if not frames:
-                    raise ValueError('Replay watermark is no longer available')
+                frames, cursors, _ = await asyncio.to_thread(read_page, stream_id, replay)
+                # Check the page through the snapshot boundary before exposing
+                # any row. An in-place rewrite can preserve file identity.
+                pending = []
                 for frame, end in zip(frames, cursors, strict=True):
-                    if cursor_offset(end) > target:
+                    fields = _cursor_fields(end)
+                    if not offset < fields['offset'] <= target:
+                        raise ValueError('Replay cursor failed to advance to the snapshot boundary')
+                    if bound_file is not None and fields.get('file') != bound_file:
+                        raise ValueError('Replay file changed since the snapshot')
+                    offset = fields['offset']
+                    if offset == target and target_anchor is not None and fields.get('anchor') != target_anchor:
+                        raise ValueError('Replay boundary changed since the snapshot')
+                    pending.append((frame, end))
+                    if offset == target or replay_count + len(pending) > replay_limit:
                         break
+                if not pending:
+                    raise ValueError('Replay watermark is no longer available')
+                if offset < target and target_anchor is not None:
+                    # The page did not include the anchor. Recheck it against
+                    # the source after the read, before yielding this page.
+                    await asyncio.to_thread(read_page, stream_id, watermark, limit=1)
+                for frame, end in pending:
                     replay_count += 1
                     if replay_count > replay_limit:
                         yield sse('gap', {'reason': 'replay_budget_exceeded', 'recover': 'request_fresh_bootstrap', 'retry_after_seconds': 5})
@@ -157,7 +185,8 @@ async def stream_events(read_page, subscriber, watermarks, *, stream_id, cursor=
                     while not subscriber.queue.empty():
                         yield await subscriber.get()
                     return
-            # Validate even an empty replay against the underlying file.
+            # Validate even an empty replay. Keep a client ahead of the indexer
+            # at its acknowledged position while it waits for the shared tail.
             await asyncio.to_thread(read_page, stream_id, replay, limit=1)
             watermarks[stream_id] = replay
         if subscriber.closed:
@@ -184,7 +213,5 @@ async def stream_events(read_page, subscriber, watermarks, *, stream_id, cursor=
                     continue
                 watermarks[value['stream_id']] = value['cursor']
             yield encoded
-            if subscriber.closed:
-                return
     except (ValueError, OSError, KeyError) as exc:
         yield sse('reset_required', {'reason': str(exc)})

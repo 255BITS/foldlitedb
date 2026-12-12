@@ -1,0 +1,46 @@
+{
+  "schema": "foldlitedb-wasmi2-fuel-calibration/v2",
+  "date": "2026-12-11",
+  "package_version": "0.6.0",
+  "view_sha256": "b9bd1e1438da55a7e5059be509d14f1c0c52900734f2724a71831b6d096e6a42",
+  "fixture": {
+    "documents": 1024,
+    "payload": {
+      "metric": "large",
+      "value": 1.2345678901234567e-100,
+      "padding": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "encoded_map_request_bytes": 249882,
+    "encoded_map_response_bytes": 51208
+  },
+  "fuel": {
+    "wasmi_2_0_0": {
+      "LazyTranslation": [
+        346352055,
+        346116148
+      ],
+      "Eager": [
+        346116148,
+        346116148
+      ]
+    },
+    "wasmi_2_0_6": {
+      "LazyTranslation": [
+        348967732,
+        348731825
+      ],
+      "Eager": [
+        348731825,
+        348731825
+      ]
+    },
+    "portable_budget": 500000000,
+    "numeric_reducer_default_budget": 50000000
+  },
+  "method": "A standalone release build used Rust 1.90.0 and the Wasmi and serde_json features from native/engine/Cargo.toml. Run the embedded probe with the path to src/foldlitedb/portable_assets/metrics.wasm as its argument. Both builds used the same metrics.wasm and the existing 1,024-document fixture. Each pair records two calls in fresh stores sharing one compiled module, with a one billion unit allowance per store. Counts include startup, input_ptr and execute. Production performs additional ABI checks. Foldlite DB 0.5.2 used Wasmi 2.0.0 with lazy translation. Foldlite DB 0.6.0 uses Wasmi 2.0.6 with eager compilation to avoid first-call translation costs within the guest budget.",
+  "probe_source": "use serde_json::json;\nuse wasmi::{CompilationMode, Config, Engine, Instance, Module, Store};\n\nfn main() {\n    let bytes = std::fs::read(std::env::args_os().nth(1).expect(\"metrics.wasm path\")).unwrap();\n    let payload =\n        json!({\"metric\":\"large\",\"value\":1.2345678901234567e-100,\"padding\":\"x\".repeat(180)});\n    let input = serde_json::to_vec(&json!({\"op\":\"map\",\"documents\":vec![payload;1024]})).unwrap();\n    for mode in [CompilationMode::LazyTranslation, CompilationMode::Eager] {\n        let mut config = Config::default();\n        config.consume_fuel(true).compilation_mode(mode);\n        let engine = Engine::new(&config);\n        let module = Module::new(&engine, &bytes).unwrap();\n        for trial in 1..=2 {\n            let mut store = Store::new(&engine, ());\n            store.set_fuel(1_000_000_000).unwrap();\n            let instance = Instance::new(&mut store, &module, &[]).unwrap();\n            let memory = instance.get_memory(&store, \"memory\").unwrap();\n            let input_ptr = instance\n                .get_typed_func::<(), i32>(&store, \"input_ptr\")\n                .unwrap();\n            let ptr = input_ptr.call(&mut store, ()).unwrap();\n            memory.write(&mut store, ptr as usize, &input).unwrap();\n            let execute = instance\n                .get_typed_func::<i32, i32>(&store, \"execute\")\n                .unwrap();\n            let len = execute.call(&mut store, input.len() as i32).unwrap();\n            let fuel = 1_000_000_000 - store.get_fuel().unwrap();\n            println!(\n                \"mode={mode:?} trial={trial} input={} output={len} fuel={fuel}\",\n                input.len()\n            );\n        }\n    }\n}\n",
+  "regression_tests": [
+    "native/engine/tests/runtime_limits.rs: default_view_fuel_accepts_a_near_capacity_maximum_document_batch",
+    "native/engine/src/wasm.rs: first_and_repeated_calls_pay_the_same_fuel_on_fresh_stores"
+  ]
+}

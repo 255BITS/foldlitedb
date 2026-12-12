@@ -1,6 +1,14 @@
 import {BrowserDatabase} from './portable/client.js';
+import {MAX_REQUEST_BYTES} from './portable/host.js';
 
 const $ = id => document.getElementById(id);
+const encoder = new TextEncoder();
+const maxDocuments = 20000;
+// The worker counts each retained record. The compact download adds brackets,
+// commas and a trailing newline around those records.
+const maxExportBytes = 16 * 1024 * 1024 + maxDocuments + 2;
+// Count a comma per mapped payload, then omit the final comma.
+const maxMapBytes = MAX_REQUEST_BYTES - JSON.stringify({op: 'map', documents: []}).length + 1;
 const example = [
   {metric: 'latency_ms', value: 42}, {metric: 'cpu_percent', value: 28}, {metric: 'error_rate', value: 0.02},
   {metric: 'latency_ms', value: 68}, {metric: 'cpu_percent', value: 43}, {metric: 'error_rate', value: 0.01},
@@ -57,11 +65,13 @@ async function render() {
   $('replay-state').textContent = 'Ready'; $('replay-state').classList.remove('verified');
 }
 async function reset() {
-  stopStream(); database?.close(); database = await BrowserDatabase.connect({base: new URL('./portable/', location.href)});
+  stopStream(); database?.close(); database = await BrowserDatabase.connect();
   await database.ingest(example.map((payload, index) => ({id: `example-${index}`, source: 'example', position: index, payload})));
   await render(); status('12 sample documents, 3 live groups. Add a measurement or start the simulated stream.');
 }
 function parseDocuments(text) {
+  const bytes = encoder.encode(text).length;
+  if (bytes > maxExportBytes) throw new Error('This input exceeds the maximum playground export size.');
   let data;
   try { data = JSON.parse(text); }
   catch {
@@ -70,18 +80,71 @@ function parseDocuments(text) {
     });
   }
   const records = Array.isArray(data) ? data : [data];
-  if (!records.length || records.length > 1024) throw new Error('Import between 1 and 1,024 documents at a time.');
   const isRetained = value => value && typeof value === 'object' && Object.hasOwn(value, 'payload') && typeof value.id === 'string' && typeof value.source === 'string' && Number.isSafeInteger(value.position);
-  return records.map(record => isRetained(record) ? record : {payload: record, source: 'import'});
+  if (records.length && records.every(isRetained)) {
+    if (records.length > maxDocuments) throw new Error('A playground export can contain at most 20,000 documents.');
+    return {records, restore: true};
+  }
+  if (bytes > 4 * 1024 * 1024) throw new Error('Choose a file or pasted input of 4 MiB or less.');
+  if (!records.length || records.length > 1024) throw new Error('Import between 1 and 1,024 documents at a time.');
+  return {records: records.map(record => isRetained(record) ? record : {payload: record, source: 'import'}), restore: false};
+}
+async function restoreBatch(target, batch) {
+  try {
+    return (await target.ingest(batch)).inserted;
+  } catch (error) {
+    // A byte-bounded batch can still exhaust the Wasm heap while decoding
+    // many nested objects. Failed ingests are atomic and each call gets a
+    // fresh Wasm instance. Split only in the disposable staging worker.
+    if (batch.length < 2 || target.closed || error.code !== 'DatabaseError') throw error;
+    const middle = Math.floor(batch.length / 2);
+    const left = await restoreBatch(target, batch.slice(0, middle));
+    return left + await restoreBatch(target, batch.slice(middle));
+  }
+}
+async function ingestRetained(target, records) {
+  let inserted = 0, batch = [], bytes = 0;
+  for (const record of records) {
+    // Sequence gaps mark the group updates between batches. Keeping runs
+    // together avoids extra updates and larger sequence numbers at the
+    // retained-byte limit. Only ordinary payloads occupy the map request.
+    const previous = batch.at(-1)?.sequence;
+    const gap = Number.isSafeInteger(previous) && Number.isSafeInteger(record.sequence) && record.sequence !== previous + 1;
+    const size = record.source.startsWith('_') ? 0 : encoder.encode(JSON.stringify(record.payload)).length + 1;
+    if (batch.length && (gap || batch.length === 1024 || bytes + size > maxMapBytes)) {
+      inserted += await restoreBatch(target, batch);
+      batch = []; bytes = 0;
+    }
+    batch.push(record); bytes += size;
+  }
+  if (batch.length) inserted += await restoreBatch(target, batch);
+  return {inserted, replayed: records.length - inserted};
+}
+async function restoreExport(records) {
+  // Keep the current worker alive until every batch of the combined history
+  // succeeds. A late conflict, limit error or failed worker leaves it intact.
+  const staged = await BrowserDatabase.connect();
+  try {
+    await ingestRetained(staged, await database.export());
+    const result = await ingestRetained(staged, records);
+    if (result.inserted) {
+      database.close();
+      database = staged;
+    }
+    return result;
+  } finally {
+    if (database !== staged) staged.close();
+  }
 }
 async function importText(text, label) {
-  if (new TextEncoder().encode(text).length > 4 * 1024 * 1024) throw new Error('Choose a file or pasted input of 4 MiB or less.');
-  const result = await database.ingest(parseDocuments(text)); await render();
+  const {records, restore} = parseDocuments(text);
+  const result = restore ? await restoreExport(records) : await database.ingest(records);
+  await render();
   status(`${label}: ${format(result.inserted)} documents added${result.replayed ? `, ${format(result.replayed)} identical replays` : ''}. Views updated atomically.`);
 }
 async function importFile(file) {
   if (!file) return;
-  if (file.size > 4 * 1024 * 1024) throw new Error('Choose a file of 4 MiB or less.');
+  if (file.size > maxExportBytes) throw new Error('This file exceeds the maximum playground export size.');
   await importText(await file.text(), file.name);
 }
 $('measurement-form').addEventListener('submit', event => {
@@ -119,7 +182,7 @@ $('replay-button').addEventListener('click', () => run(async () => {
   status(`Replay verified: ${format(result.documents)} retained documents rebuilt ${format(result.groups)} groups with identical states and results.`);
 }));
 $('export-button').addEventListener('click', () => run(async () => {
-  const documents = await database.export(), blob = new Blob([JSON.stringify(documents, null, 2) + '\n'], {type: 'application/json'});
+  const documents = await database.export(), blob = new Blob([JSON.stringify(documents) + '\n'], {type: 'application/json'});
   const url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = 'foldlite-documents.json'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000); status(`Exported ${format(documents.length)} documents with identities, sources, and positions. Import them here or replay them in Python.`);
 }));

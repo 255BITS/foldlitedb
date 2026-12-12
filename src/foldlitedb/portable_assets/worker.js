@@ -87,9 +87,9 @@ class MemoryDatabase {
     this.checkpoints = new Map(); this.states = new Map(); this.history = []; this.historyEntries = []; this.documentBytes = 0; this.historyBytes = 0;
   }
   cursor(sequence = this.sequence) { return `${this.epoch}:${this.view.spec.sha256}:${sequence}`; }
-  readCursor(cursor, allowStart = false) {
-    if (cursor === undefined || cursor === null) return allowStart ? 0 : this.sequence;
-    if (allowStart && cursor === 0) return 0;
+  readCursor(cursor, forChanges = false) {
+    if (cursor === undefined || cursor === null) return forChanges ? 0 : this.sequence;
+    if (forChanges && cursor === 0) return 0;
     if (typeof cursor !== 'string') throw new ViewError('Cursor must be an opaque cursor string');
     if (!cursor.startsWith(`${this.epoch}:${this.view.spec.sha256}:`)) throw new CursorExpired('Cursor belongs to another database or view module.' + cursorRecovery);
     const tail = cursor.slice(cursor.lastIndexOf(':') + 1);
@@ -97,6 +97,14 @@ class MemoryDatabase {
     const sequence = Number(tail);
     if (!Number.isSafeInteger(sequence)) throw new ViewError('Invalid cursor sequence');
     if (sequence > this.sequence) throw new CursorExpired('Cursor is ahead of committed state.' + cursorRecovery);
+    if (!forChanges && sequence !== this.sequence) {
+      // Each historical snapshot ends immediately before the first document
+      // of the next batch. A change page can also end inside a batch.
+      const next = partitionPoint(this.batches, batch => batch[0].sequence <= sequence);
+      if (this.batches[next]?.[0].sequence !== sequence + 1) {
+        throw new ViewError('Snapshot cursor must identify a committed batch boundary');
+      }
+    }
     return sequence;
   }
   ingest(input, validated = false) {

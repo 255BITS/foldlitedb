@@ -21,7 +21,7 @@
         <span>A document array, or one document per line.</span>
         <label class="studio-button file-label" for="document-file">Choose a file <span aria-hidden="true">↗</span></label>
         <input class="visually-hidden" id="document-file" type="file" accept=".json,.jsonl,.ndjson,application/json">
-        <small>Up to 1,024 small documents per import. Files stay in this browser.</small>
+        <small>Import up to 1,024 small documents or restore a full playground export. Files stay in this browser.</small>
       </div>
       <form id="measurement-form" class="measurement-form">
         <div class="studio-subheading">Add a measurement</div>
@@ -63,5 +63,6 @@ with Database("metrics.fold", view) as db:
 
 <h2 id="replay-anywhere">Your documents are the source of truth</h2>
 <p>Try the live stream, add a few measurements, then select <strong>Rebuild &amp; verify</strong>. A fresh in-memory database replays every retained document through the same module and compares its complete view states and results. Existing views keep their cursors.</p>
-<p>Exported JSON includes document identities, sources, positions, and payloads. Importing it again is an identical replay: each retained document counts once. Changing an existing identity or position fails the whole batch. Use those same records to rebuild the native database.</p>
+<p>Exported JSON includes document identities, sources, positions, and payloads. After a reload, choose the downloaded file to restore your work. Each retained document counts once. You can also use these records to rebuild a native database.</p>
+<p>The playground restores exports in bounded batches in a separate worker, up to 20,000 documents and 16 MiB of retained records in total. It switches to the new worker only after the entire import succeeds. Conflicting records leave your current workspace intact. A successful restore that adds documents regenerates sequences and cursors.</p>
 <div class="note"><p><strong>A portable computation preview.</strong> This browser database keeps documents and view history in memory. Export them to keep your work. The live stream is simulated locally; this page makes no requests containing your documents. Python provides the persistent Rust document-log engine with a disposable view cache.</p></div>

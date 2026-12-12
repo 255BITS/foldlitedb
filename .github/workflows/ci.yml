@@ -72,6 +72,7 @@ jobs:
           cargo fmt --manifest-path native/Cargo.toml --all --check
           cargo clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path native/Cargo.toml -p foldlitedb-portable-engine -p foldlitedb-reducer-wasm
+          python scripts/check_rust_consumer.py
           python scripts/build_reducer_wasm.py --check
           python scripts/build_native_notices.py --check
       - run: python -m pip install '.[dev,browser]'

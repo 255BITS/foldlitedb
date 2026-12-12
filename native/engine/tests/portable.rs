@@ -119,6 +119,77 @@ fn snapshots_changes_and_document_exports_are_continuous() {
 }
 
 #[test]
+fn change_positions_inside_a_batch_are_only_valid_for_changes() {
+    let mut engine = Engine::open(":memory:", METRICS).unwrap();
+    let empty = engine.current_cursor().unwrap();
+    let first = execute(
+        &mut engine,
+        json!({"op":"ingest","documents":[
+            {"payload":{"metric":"a","value":1}},
+            {"payload":{"metric":"b","value":2}}
+        ]}),
+    );
+    let page = execute(&mut engine, json!({"op":"changes","since":0,"limit":1}));
+    assert_eq!(page["complete"], false);
+    assert_eq!(page["rows"][0]["key"], "a");
+    for op in ["query", "documents", "document_batches"] {
+        let err = engine
+            .execute(json!({"op":op,"cursor":page["cursor"]}))
+            .unwrap_err();
+        assert!(err.contains("committed batch boundary"), "{op}: {err}");
+    }
+    let rest = execute(&mut engine, json!({"op":"changes","since":page["cursor"]}));
+    assert_eq!(rest["rows"][0]["key"], "b");
+    assert_eq!(rest["cursor"], first["cursor"]);
+    insert(&mut engine, "c", 3.0);
+    assert_eq!(
+        execute(&mut engine, json!({"op":"query","cursor":empty}))["rows"],
+        json!([])
+    );
+    let snapshot = execute(&mut engine, json!({"op":"query","cursor":rest["cursor"]}));
+    assert_eq!(snapshot["rows"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn callback_coverage_finds_the_next_batch_up_to_a_historical_snapshot() {
+    let mut engine = Engine::open(":memory:", METRICS).unwrap();
+    let mut cursors = vec![engine.current_cursor().unwrap()];
+    for i in 0..128 {
+        execute(
+            &mut engine,
+            json!({"op":"ingest","documents":[
+                {"source":"_meta","payload":i}, {"source":"_meta","payload":i}
+            ]}),
+        );
+        cursors.push(engine.current_cursor().unwrap());
+    }
+    for end in [0, 1, 63, 127, 128] {
+        for start in 0..=end {
+            let page = execute(
+                &mut engine,
+                json!({"op":"document_batches","since":2*start,"cursor":cursors[end]}),
+            );
+            let next = end.min(start + 1);
+            assert_eq!(page["sequence"], 2 * next);
+            assert_eq!(page["complete"], next == end);
+            if start == end {
+                assert_eq!(page["documents"], json!([]));
+            } else {
+                assert_eq!(page["documents"][0]["payload"], start);
+                assert_eq!(page["documents"][1]["payload"], start);
+            }
+        }
+    }
+    // Coverage must be an exact boundary at or before the pinned snapshot.
+    for since in [1, 127, 130] {
+        assert!(engine
+            .execute(json!({"op":"document_batches","since":since,"cursor":cursors[64]}))
+            .unwrap_err()
+            .contains("Callback coverage"));
+    }
+}
+
+#[test]
 fn conflicts_roll_back_documents_checkpoints_and_view_changes() {
     let mut engine = Engine::open(":memory:", METRICS).unwrap();
     execute(

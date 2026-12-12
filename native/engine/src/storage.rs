@@ -140,6 +140,8 @@ fn preserve_unrecognized_sidecar(path: &Path) -> Result<()> {
 #[cfg(test)]
 thread_local! {
     static FAILURE: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+    static FAILURE_DIRECTORY: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    static RECOVERY_SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn take_failure(name: &str) -> bool {
@@ -151,6 +153,9 @@ fn take_failure(name: &str) -> bool {
             .is_some_and(|value| *value == name)
         {
             failure.replace(None);
+            if let Some(directory) = FAILURE_DIRECTORY.take() {
+                std::env::set_current_dir(directory).unwrap();
+            }
             true
         } else {
             false
@@ -203,6 +208,23 @@ fn header_version(id: Uuid, legacy: bool) -> Vec<u8> {
     bytes
 }
 
+// The coordination and log locks must both be held throughout initialization.
+fn write_new_header(file: &mut File, path: &Path) -> Result<(String, [u8; 32])> {
+    let id = Uuid::new_v4();
+    let bytes = header_version(id, false);
+    file.seek(SeekFrom::Start(0)).map_err(error)?;
+    if take_failure("new-log-header-short-write") {
+        file.write_all(&bytes[..bytes.len() / 2]).map_err(error)?;
+        return Err("Native storage: injected incomplete log header".into());
+    }
+    file.write_all(&bytes).map_err(error)?;
+    file.set_len(HEADER_SIZE).map_err(error)?;
+    io_boundary("new-log-header-sync")?;
+    file.sync_all().map_err(error)?;
+    sync_directory(path)?;
+    Ok((id.to_string(), Sha256::digest(bytes).into()))
+}
+
 fn chained(prefix: &[u8; 32], frame: &[u8]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(prefix);
@@ -224,8 +246,18 @@ fn resolve_primary_path(requested: &Path) -> Result<PathBuf> {
     }
     let mut current = requested.to_path_buf();
     for _ in 0..40 {
-        let Ok(metadata) = fs::symlink_metadata(&current) else {
-            return Ok(current);
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A new log has no inode to canonicalize yet. Pin its actual
+                // parent now, including when a directory alias is retargeted.
+                let name = current
+                    .file_name()
+                    .ok_or("A database path must name a file")?;
+                let parent = current.parent().ok_or("Missing database directory")?;
+                return Ok(fs::canonicalize(parent).map_err(error)?.join(name));
+            }
+            Err(e) => return Err(error(e)),
         };
         if !metadata.file_type().is_symlink() {
             return fs::canonicalize(&current).map_err(error);
@@ -246,37 +278,57 @@ fn resolve_primary_path(requested: &Path) -> Result<PathBuf> {
     Err("Too many levels of symbolic links".into())
 }
 
-impl Storage {
-    pub fn open_with_options(path: &str, reset: bool, create_new: bool) -> Result<Self> {
-        Self::open_mode(path, reset, create_new, false)
+// Called with the migration's coordination lock still held, including when
+// initialization itself failed and there is no complete header to inspect.
+fn remove_created_destination(file: File, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let created = file.metadata().map_err(error)?;
+        let current = fs::symlink_metadata(path).map_err(error)?;
+        if (created.dev(), created.ino()) != (current.dev(), current.ino()) {
+            return Err("Migration destination was replaced, refusing to remove it".into());
+        }
     }
+    // On Windows an exclusive share mode prevents rename or replacement until
+    // the creating handle is closed. Unix keeps the inode open through unlink.
+    #[cfg(not(unix))]
+    drop(file);
+    fs::remove_file(path).map_err(error)?;
+    sync_directory(path)
+}
 
-    fn open_mode(
-        path: &str,
-        reset: bool,
-        create_new: bool,
-        migration_source: bool,
-    ) -> Result<Self> {
+impl Storage {
+    pub fn open_with_options(path: &str, reset: bool) -> Result<Self> {
         if path == ":memory:" {
-            if create_new {
-                return Err("Migration destination must be a persistent log path".into());
-            }
             return Ok(Self::Memory {
                 batches: Vec::new(),
             });
         }
-        let requested = PathBuf::from(path);
+        let requested = std::path::absolute(path).map_err(error)?;
+        Self::open_mode(&requested, reset, false, false)
+    }
+
+    fn open_mode(
+        requested: &Path,
+        reset: bool,
+        create_new: bool,
+        migration_source: bool,
+    ) -> Result<Self> {
+        if !requested.is_absolute() {
+            return Err("Database path must resolve to an absolute path".into());
+        }
         if !migration_source {
-            validate_primary_path(&requested)?;
+            validate_primary_path(requested)?;
         }
         // A symbolic alias must use its target's sidecars and reservation policy.
         // Actual inode locking below additionally protects hard-link aliases.
-        let path = resolve_primary_path(&requested)?;
+        let path = resolve_primary_path(requested)?;
         if !migration_source {
             validate_primary_path(&path)?;
         }
         if create_new
-            && (fs::symlink_metadata(&requested).is_ok() || fs::symlink_metadata(&path).is_ok())
+            && (fs::symlink_metadata(requested).is_ok() || fs::symlink_metadata(&path).is_ok())
         {
             return Err("Migration destination already exists".into());
         }
@@ -343,8 +395,19 @@ impl Storage {
         validate_sidecar(&sibling(&path, ".cache"))?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Apply only on creation. Reopening must preserve existing modes.
+            options.mode(0o600);
+        }
         if create_new {
             options.create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(0);
+            }
         } else {
             options.create(true);
         }
@@ -376,16 +439,7 @@ impl Storage {
                 // Keep both coordination and data inode locks for the entire reset.
                 // A reset is explicitly destructive; I/O failure is reported rather
                 // than hidden, and the stable lock inode is never removed.
-                let bytes = header_version(Uuid::new_v4(), false);
-                file.seek(SeekFrom::Start(0)).map_err(error)?;
-                if take_failure("new-log-header-short-write") {
-                    file.write_all(&bytes[..bytes.len() / 2]).map_err(error)?;
-                    return Err("Native storage: injected incomplete log header".into());
-                }
-                file.write_all(&bytes).map_err(error)?;
-                file.set_len(HEADER_SIZE).map_err(error)?;
-                file.sync_all().map_err(error)?;
-                sync_directory(&path)?;
+                write_new_header(&mut file, &path)?;
             }
             let mut bytes = [0u8; HEADER_SIZE as usize];
             file.seek(SeekFrom::Start(0)).map_err(error)?;
@@ -435,11 +489,7 @@ impl Storage {
                 if create_new {
                     // `create_new` proved this file belongs to this migration;
                     // retain coordination ownership while removing a failed init.
-                    drop(file);
-                    if let Err(cleanup) = fs::remove_file(&path)
-                        .map_err(error)
-                        .and_then(|()| sync_directory(&path))
-                    {
+                    if let Err(cleanup) = remove_created_destination(file, &path) {
                         return Err(format!("{failure}; could not remove incomplete migration destination: {cleanup}"));
                     }
                 }
@@ -460,14 +510,49 @@ impl Storage {
         }))
     }
 
+    /// Reset an already verified projection store without releasing ownership.
+    pub(crate) fn reset_owned(&mut self) -> Result<()> {
+        let disk = match self {
+            Self::Memory { batches } => {
+                batches.clear();
+                return Ok(());
+            }
+            Self::Disk(disk) => disk,
+        };
+        if disk.poisoned {
+            return Err("Native log writer is poisoned; close and reopen".into());
+        }
+        if disk.legacy || disk.read_only_handle {
+            return Err("Cannot reset a read-only projection log".into());
+        }
+        let (id, prefix) = write_new_header(&mut disk.file, &disk.path).map_err(|failure| {
+            disk.poisoned = true;
+            format!("{failure}; reset outcome may be uncertain, close and reopen")
+        })?;
+        disk.database_id = id;
+        disk.prefix = prefix;
+        disk.offset = HEADER_SIZE;
+        disk.batches = 0;
+        Ok(())
+    }
+
     pub fn migrate(source: &str, destination: &str) -> Result<()> {
         if source == ":memory:" || destination == ":memory:" {
             return Err("Migration requires persistent source and destination paths".into());
         }
-        if !Path::new(source).is_file() {
+        // Source verification can take a long time. Resolve both relative
+        // arguments against the same directory before any file operations.
+        let base = if Path::new(source).is_relative() || Path::new(destination).is_relative() {
+            std::env::current_dir().map_err(error)?
+        } else {
+            PathBuf::new()
+        };
+        let source = base.join(source);
+        let destination = base.join(destination);
+        if !source.is_file() {
             return Err("Migration source must be an existing document log".into());
         }
-        let mut original = Self::open_mode(source, false, false, true)?;
+        let mut original = Self::open_mode(&source, false, false, true)?;
         let mut batches = Vec::new();
         let mut identities = HashSet::new();
         let mut checkpoints = BTreeMap::new();
@@ -496,7 +581,7 @@ impl Storage {
             }
             Self::Memory { .. } => unreachable!(),
         }
-        let mut copied = Self::open_with_options(destination, false, true)?;
+        let mut copied = Self::open_mode(&destination, false, true, false)?;
         for batch in batches {
             if let Err(failure) = copied.append(batch) {
                 // Only this call's exclusively-created destination is removed,
@@ -521,9 +606,7 @@ impl Storage {
         let Disk {
             file, _lock, path, ..
         } = disk;
-        drop(file);
-        fs::remove_file(&path).map_err(error)?;
-        sync_directory(&path)?;
+        remove_created_destination(file, &path)?;
         drop(_lock);
         Ok(())
     }
@@ -660,12 +743,23 @@ impl Storage {
         let destination = sibling(&disk.path, ".cache");
         validate_sidecar(&destination)?;
         let temporary = sibling(&disk.path, &format!(".cache.{}.tmp", Uuid::new_v4()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            // Checkpoints contain the full document history. Limit access at
+            // creation, retaining tighter restrictions across atomic replacement.
+            let mut mode = disk.file.metadata().map_err(error)?.mode() & 0o600;
+            match fs::symlink_metadata(&destination) {
+                Ok(current) => mode &= current.mode(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(error(e)),
+            }
+            options.mode(mode);
+        }
+        let mut file = options.open(&temporary).map_err(error)?;
         let result = (|| -> Result<u64> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(error)?;
             file.write_all(&[0u8; CACHE_HEADER as usize])
                 .map_err(error)?;
             // Place BufWriter outside DigestWriter so SHA-256 updates on 64 KiB
@@ -862,8 +956,17 @@ impl Disk {
             }
             if recover && !self.read_only_handle {
                 self.file.set_len(offset).map_err(error)?;
-                self.file.sync_all().map_err(error)?;
             }
+        }
+        // A complete final frame can be visible after a failed append sync.
+        // An identical retry will perform no writes, so recovery must establish
+        // durability before the recovered records are exposed to the caller.
+        if recover && !self.read_only_handle && (recovered > 0 || (!self.legacy && batch_count > 0))
+        {
+            io_boundary("recovery-sync")?;
+            self.file.sync_all().map_err(error)?;
+            #[cfg(test)]
+            RECOVERY_SYNCS.set(RECOVERY_SYNCS.get() + 1);
         }
         self.file.seek(SeekFrom::Start(offset)).map_err(error)?;
         self.offset = offset;
@@ -953,6 +1056,7 @@ mod failure_tests {
     use super::FAILURE;
     use crate::Engine;
     use serde_json::{json, Value};
+    use std::fs;
     use std::io::{Read, Seek, SeekFrom};
 
     const MODULE: &[u8] = include_bytes!("../../../src/foldlitedb/portable_assets/metrics.wasm");
@@ -1006,7 +1110,19 @@ mod failure_tests {
             assert!(owner.execute(request("refused", 3)).is_err());
             assert!(bytes(&owner).starts_with(&prefix));
             drop(owner);
+            let successful_syncs = super::RECOVERY_SYNCS.get();
+            if boundary == "append-sync" {
+                // A complete but unsynced batch must not become a replayable
+                // record if the recovery sync also fails.
+                let uncertain = fs::read(&path).unwrap();
+                inject("recovery-sync");
+                let error = Engine::open(path.to_str().unwrap(), MODULE).err().unwrap();
+                assert!(error.contains("recovery-sync"), "{error}");
+                assert_eq!(fs::read(&path).unwrap(), uncertain);
+                assert_eq!(super::RECOVERY_SYNCS.get(), successful_syncs);
+            }
             let mut recovered = open(&path);
+            assert_eq!(super::RECOVERY_SYNCS.get(), successful_syncs + 1);
             let expected_count = if boundary == "append-sync" { 2 } else { 1 };
             assert_eq!(
                 recovered.execute(json!({"op":"stats"})).unwrap()["documents"],
@@ -1027,6 +1143,96 @@ mod failure_tests {
             );
             assert!(bytes(&recovered).starts_with(&prefix));
         }
+    }
+
+    #[test]
+    fn owned_reset_keeps_ownership_and_poisoning_on_header_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("projection.fold");
+        let name = path.to_str().unwrap();
+        let mut storage = super::Storage::open_with_options(name, false).unwrap();
+        let before = storage.initial_prefix();
+        storage.reset_owned().unwrap();
+        assert_ne!(storage.initial_prefix(), before);
+        assert!(super::Storage::open_with_options(name, false).is_err());
+        for boundary in ["new-log-header-short-write", "new-log-header-sync"] {
+            let failing = directory.path().join(boundary);
+            let name = failing.to_str().unwrap();
+            let mut storage = super::Storage::open_with_options(name, false).unwrap();
+            inject(boundary);
+            assert!(storage.reset_owned().unwrap_err().contains("uncertain"));
+            assert!(storage.poisoned());
+            assert!(storage.reset_owned().unwrap_err().contains("poisoned"));
+            assert!(super::Storage::open_with_options(name, true).is_err());
+        }
+        let legacy = super::header_version(uuid::Uuid::new_v4(), true);
+        let path = directory.path().join("legacy.fold");
+        fs::write(&path, &legacy).unwrap();
+        let mut storage = super::Storage::open_with_options(path.to_str().unwrap(), false).unwrap();
+        assert!(storage.reset_owned().unwrap_err().contains("read-only"));
+        drop(storage);
+        assert_eq!(fs::read(path).unwrap(), legacy);
+    }
+
+    #[test]
+    fn relative_paths_survive_directory_changes() {
+        // CWD is process-wide, so change it only inside a dedicated child.
+        const CHILD: &str = "FOLD_STORAGE_CWD_CHILD";
+        let Some(directory) = std::env::var_os(CHILD) else {
+            let directory = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::failure_tests::relative_paths_survive_directory_changes",
+                ])
+                .env(CHILD, directory.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(directory.path().join("source.fold.cache").is_file());
+            return;
+        };
+        std::env::set_current_dir(directory).unwrap();
+        let first = std::env::current_dir().unwrap();
+        let other = first.join("other");
+        fs::create_dir(&other).unwrap();
+        let mut unrelated = open(&other.join("copy.fold"));
+        unrelated.execute(request("unrelated", 7)).unwrap();
+        drop(unrelated);
+        let untouched = fs::read(other.join("copy.fold")).unwrap();
+
+        let mut source = open(std::path::Path::new("source.fold"));
+        source.execute(request("source", 1)).unwrap();
+        std::env::set_current_dir(&other).unwrap();
+        source.execute(json!({"op":"close"})).unwrap();
+        assert!(first.join("source.fold.cache").is_file());
+        assert!(!other.join("source.fold.cache").exists());
+
+        for boundary in ["new-log-header-short-write", "append-short-write"] {
+            std::env::set_current_dir(&first).unwrap();
+            super::FAILURE_DIRECTORY.set(Some(other.clone()));
+            inject(boundary);
+            let error = Engine::migrate_log("source.fold", "copy.fold").unwrap_err();
+            assert!(error.contains("injected"), "{error}");
+            assert_eq!(std::env::current_dir().unwrap(), other);
+            assert_eq!(fs::read(other.join("copy.fold")).unwrap(), untouched);
+            assert!(!first.join("copy.fold").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_cleanup_refuses_a_replaced_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("copy.fold");
+        let copy = super::Storage::open_mode(&path, false, true, false).unwrap();
+        fs::rename(&path, directory.path().join("moved.fold")).unwrap();
+        fs::write(&path, b"new occupant").unwrap();
+        assert!(copy
+            .discard_new_destination()
+            .unwrap_err()
+            .contains("replaced"));
+        assert_eq!(fs::read(path).unwrap(), b"new occupant");
     }
 
     #[test]
