@@ -7,11 +7,17 @@ use crate::{
     Engine, EngineError, TypedResult, MAX_PAGE,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const FORMAT: &str = "foldlite-changes-v1";
 
-impl Engine {
-    pub(super) fn changes(&self, request: &Value, filtered: bool) -> TypedResult<Value> {
+struct ChangeSelector {
+    selector: Selector,
+    digest: String,
+}
+
+impl ChangeSelector {
+    fn parse(request: &Value, filtered: bool) -> TypedResult<Option<Self>> {
         // A misspelled or unsupported filter must never broaden a change feed.
         let mut selected = false;
         for field in request.as_object().unwrap().keys() {
@@ -34,14 +40,27 @@ impl Engine {
         if filtered && !selected {
             return Err("filtered_changes requires a key, range bounds, or prefix".into());
         }
-        let selector = filtered.then(|| Selector::parse(request)).transpose()?;
-        let selector = selector.as_ref();
-        let since = self.change_position(request.get("since"), selector)?;
+        if !filtered {
+            return Ok(None);
+        }
+        // Keep continuations small even when the original selector approached
+        // the browser transport limit. The digest binds options, not identity.
+        let selector = Selector::parse(request)?;
+        let digest = format!("{:x}", Sha256::digest(selector.canonical()));
+        Ok(Some(Self { selector, digest }))
+    }
+}
+
+impl Engine {
+    pub(super) fn changes(&self, request: &Value, filtered: bool) -> TypedResult<Value> {
+        let selection = ChangeSelector::parse(request, filtered)?;
+        let selection = selection.as_ref();
+        let since = self.change_position(request.get("since"), selection)?;
         let limit = page_limit(request)?;
         let scan_limit = bounded_limit(request, "scan_limit", MAX_PAGE)?;
         let history = &self.state.history;
 
-        if let Some(key) = selector.and_then(Selector::exact_key) {
+        if let Some(key) = selection.and_then(|s| s.selector.exact_key()) {
             // Seek directly to this key's first pending version. The index is
             // rebuilt on reopen and kept in sequence order by State::publish.
             let indices = self
@@ -52,26 +71,26 @@ impl Engine {
                 .unwrap_or_default();
             let start = indices.partition_point(|&i| history[i].sequence <= since);
             let versions = indices[start..].iter().map(|&i| &history[i]);
-            self.change_page(versions, selector, limit, scan_limit)
+            self.change_page(versions, selection, limit, scan_limit)
         } else {
             let start = history.partition_point(|v| v.sequence <= since);
-            self.change_page(history[start..].iter(), selector, limit, scan_limit)
+            self.change_page(history[start..].iter(), selection, limit, scan_limit)
         }
     }
 
     fn change_position(
         &self,
         since: Option<&Value>,
-        selector: Option<&Selector>,
+        selection: Option<&ChangeSelector>,
     ) -> TypedResult<u64> {
-        if let (Some(Value::String(token)), Some(selector)) = (since, selector) {
+        if let (Some(Value::String(token)), Some(selection)) = (since, selection) {
             if token.starts_with('[') {
-                let (format, cursor, selection): (String, String, String) =
+                let (format, cursor, digest): (String, String, String) =
                     serde_json::from_str(token).map_err(|_| "Invalid filtered changes cursor")?;
                 if format != FORMAT {
                     return Err("Invalid filtered changes cursor".into());
                 }
-                if selection != selector.canonical() {
+                if digest != selection.digest {
                     return Err("Filtered changes cursor belongs to a different selector".into());
                 }
                 return self.parse_cursor(Some(&Value::String(cursor)), true);
@@ -84,7 +103,7 @@ impl Engine {
     fn change_page<'a>(
         &self,
         mut versions: impl ExactSizeIterator<Item = &'a Version>,
-        selector: Option<&Selector>,
+        selection: Option<&ChangeSelector>,
         limit: usize,
         scan_limit: usize,
     ) -> TypedResult<Value> {
@@ -96,7 +115,7 @@ impl Engine {
             position = version.sequence;
             scanned += 1;
             let key = version_key(version)?;
-            if selector.is_none_or(|s| s.matches(&key)) {
+            if selection.is_none_or(|s| s.selector.matches(&key)) {
                 rows.push(version_value_with_key(&key.0, version));
                 if rows.len() == limit {
                     break;
@@ -110,8 +129,8 @@ impl Engine {
         } else {
             position
         });
-        if let Some(selector) = selector {
-            let cursor = json!([FORMAT, cursor, selector.canonical()]).to_string();
+        if let Some(selection) = selection {
+            let cursor = json!([FORMAT, cursor, selection.digest]).to_string();
             Ok(json!({"rows":rows,"cursor":cursor,"complete":complete,"scanned":scanned}))
         } else {
             Ok(json!({"rows":rows,"cursor":cursor,"complete":complete}))

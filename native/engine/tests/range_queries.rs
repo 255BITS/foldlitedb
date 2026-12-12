@@ -512,3 +512,16 @@ fn change_requests_reject_ignored_selectors_and_incompatible_tokens() {
                                         "since":last["cursor"]}))
         .is_err());
 }
+
+#[test]
+fn change_cursor_size_does_not_grow_with_the_selector() {
+    let mut engine = engine();
+    let prefix = "private".repeat(1024);
+    let mut request = json!({"op":"filtered_changes","prefix":prefix});
+    let page = execute(&mut engine, request.clone());
+    let token = page["cursor"].as_str().unwrap();
+    assert!(token.len() < 256);
+    assert!(!token.contains("private"));
+    request["since"] = page["cursor"].clone();
+    assert_eq!(execute(&mut engine, request)["cursor"], page["cursor"]);
+}
