@@ -459,7 +459,16 @@ fn browser_number_spellings_are_normalized_for_mapping_export_and_replay() {
     // Replies use a float/exponent representation, retaining double semantics
     // for clients such as Python whose JSON integer parser is arbitrary precision.
     let reply = serde_json::to_string(&exported).unwrap();
-    assert!(reply.contains("1.0000000000000001e18"), "{reply}");
+    // serde_json 1.0.157 writes an explicit plus for positive exponents.
+    // Either spelling must round-trip as the same double, never an integer.
+    assert!(
+        reply.contains("1.0000000000000001e+18") || reply.contains("1.0000000000000001e18"),
+        "{reply}"
+    );
+    let decoded: Value = serde_json::from_str(&reply).unwrap();
+    let value = &decoded["documents"][0]["payload"]["value"];
+    assert!(value.is_f64());
+    assert_eq!(value.as_f64(), Some(expected));
     drop(engine);
     let mut reopened = Engine::open(path.to_str().unwrap(), METRICS).unwrap();
     assert_eq!(execute(&mut reopened, json!({"op":"documents"})), exported);
