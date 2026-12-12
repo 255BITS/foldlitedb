@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from foldlitedb import Database, DatabaseError, Document, OrderedFold, RustReducer, View
+from foldlitedb import CursorExpired, Database, DatabaseError, Document, OrderedFold, RustReducer, View
 
 
 def total_view(*, version="1", mapper=None, reducer=None, references=None):
@@ -144,6 +144,129 @@ def test_callback_view_descriptor_change_rebuilds_retained_prefix(tmp_path):
         assert total(db) == 10
         db.add({"value": 4})
         assert total(db) == 18
+
+
+@pytest.mark.parametrize("reference", [True, 1.0], ids=["boolean", "float"])
+def test_typed_callback_reference_change_preserves_untouched_groups(tmp_path, reference):
+    path = tmp_path / "typed.fold"
+    with Database(path, total_view(references={"option": [1]})) as db:
+        db.add_many([{"key": "a", "value": 2}, {"key": "b", "value": 3}])
+        old_cursor = db.query().cursor
+
+    def mapper(doc):
+        return [(doc.payload["key"], 2 * doc.payload["value"])]
+
+    changed = total_view(references={"option": [reference]}, mapper=mapper)
+    with Database(path, changed) as db:
+        with pytest.raises(CursorExpired):
+            db.query(cursor=old_cursor)
+        assert [r.result for r in db.rows()] == [4, 6]
+        db.add({"key": "a", "value": 4})
+        saved = db.query()
+        assert [(r.key, r.result) for r in saved.rows] == [("a", 12), ("b", 6)]
+    with Database(path, changed) as db:
+        assert db.query(cursor=saved.cursor) == saved
+        db.rebuild()
+        assert db.query().rows == saved.rows
+
+
+def test_unsigned_legacy_callback_checkpoint_replays_its_documents(tmp_path):
+    path = tmp_path / "legacy-callback.fold"
+    with Database(path, total_view()) as db:
+        db.add({"value": 7})
+        checkpoints = db._call({"op": "callback_checkpoints"})
+        # A 0.5.x descriptor can cover the full log but lack untouched groups.
+        descriptor = checkpoints["totals"]["descriptor"]
+        del descriptor["signature"], descriptor["callback_format"]
+        checkpoints["totals"]["groups"] = []
+        db._call({"op": "set_callback_checkpoints", "checkpoints": checkpoints})
+    with Database(path, total_view()) as db:
+        assert db.stats()["cache"]["status"] == "loaded"
+        assert total(db) == 7
+
+
+def test_native_rejects_mismatched_delta_before_appending_source():
+    with Database(":memory:", total_view()) as db:
+        db.add({"value": 3})
+        before = db._call({"op": "callback_checkpoints"})
+        prepared = db._call({"op": "prepare_ingest", "documents": [{"payload": {"value": 4}}]})
+        delta = {
+            "format": 1, "sequence": prepared["sequence"], "groups": [],
+            "descriptor": {**before["totals"]["descriptor"], "signature": "0" * 64},
+        }
+        with pytest.raises(DatabaseError, match="matching checkpoint descriptor"):
+            db._call({"op": "commit_prepared", "token": prepared["token"], "callback_updates": {"totals": delta}})
+        assert db.stats()["documents"] == 1
+        assert db._call({"op": "callback_checkpoints"}) == before
+
+
+@pytest.mark.parametrize("second, expected", [([1, 1], float(2**64)), (None, 0)])
+def test_numeric_fold_agrees_across_batch_cache_and_replay_boundaries(tmp_path, second, expected):
+    def step(state, value):
+        return state + value[0] * value[1] if value else (state + 1) - state
+
+    view = total_view(mapper=lambda doc: [("k", doc.payload)], reducer=OrderedFold(0, step, version="1"))
+    first = [2**32, 2**32]
+    with Database(":memory:", view) as db:
+        db.add_many([first, second])
+        assert total(db) == expected
+    with Database(":memory:", view) as db:
+        db.add(first)
+        db.add(second)
+        assert total(db) == expected
+    path = tmp_path / "numeric.fold"
+    with Database(path, view) as db:
+        db.add(first)
+        assert type(db.query().rows[0].state) is float
+    with Database(path, view) as db:
+        assert db.stats()["cache"]["status"] == "loaded"
+        db.add(second)
+        assert total(db) == expected
+        db.rebuild()
+        assert total(db) == expected
+    Path(str(path) + ".cache").unlink()
+    with Database(path, view) as db:
+        assert total(db) == expected
+
+
+def test_numeric_fold_normalizes_nested_identity_state_and_results():
+    def step(state, value):
+        assert type(state["items"][0]) is float
+        return {"items": [2**64 + value]}
+
+    def finalize(state):
+        assert type(state["items"][0]) is float
+        return [-(2**64)]
+
+    fold = OrderedFold({"items": [2**53]}, step, version="1", finalize=finalize)
+    with Database(":memory:", total_view(reducer=fold)) as db:
+        db.add({"value": 0})
+        assert type(total(db)[0]) is float
+        with pytest.raises(DatabaseError, match="exactly representable"):
+            db.add({"value": 1})
+        assert db.stats()["documents"] == 1
+
+
+def test_fold_observes_stable_object_order_across_checkpoints(tmp_path):
+    def step(state, value):
+        if value:
+            return {"z": 1, "a": [{"z": 2, "a": 3}]}
+        return [next(iter(state)), next(iter(state["a"][0]))]
+
+    view = total_view(mapper=lambda doc: [("x", doc.payload)], reducer=OrderedFold(0, step, version="1"))
+    path = tmp_path / "object-order.fold"
+    with Database(path, view) as db:
+        db.add(1)
+        staged = db.query().rows[0]
+    with Database(path, view) as db:
+        db.add(None)
+        assert total(db) == ["a", "a"]
+        db.rebuild()
+        assert total(db) == ["a", "a"]
+    assert list(staged.state) == list(staged.result["a"][0]) == ["a", "z"]
+    with Database(":memory:", view) as db:
+        db.add_many([1, None])
+        assert total(db) == ["a", "a"]
 
 
 def test_callback_paging_pins_snapshot_and_returns_independent_json():
@@ -351,7 +474,7 @@ def test_lazy_finalization_and_group_reduction_enforce_reentrancy_and_rebuild_wr
 
 
 def test_explicit_view_query_disambiguation_and_rust_reducer_trap_recovery():
-    from foldlitedb import CursorExpired, DocumentConflict
+    from foldlitedb import DocumentConflict
     from foldlitedb.reducers import Reducer
 
     with Database(":memory:", View("by_key_primary", version="1",

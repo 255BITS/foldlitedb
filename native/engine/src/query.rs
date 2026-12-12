@@ -1,6 +1,6 @@
 //! Portable JSON collation and selector-bound query pagination.
 use crate::{
-    json::{canonical_json, validate_exact_integers, validate_json},
+    json::{canonical_json, ordered_members, validate_exact_integers, validate_json},
     Result,
 };
 use serde_json::{json, Map, Value};
@@ -43,9 +43,8 @@ pub fn compare_json_keys(left: &Value, right: &Value) -> Ordering {
             left.len().cmp(&right.len())
         }
         (Value::Object(left), Value::Object(right)) => {
-            // `serde_json::Map` without `preserve_order` is a `BTreeMap`
-            // already sorted by `String::cmp` (Unicode scalar order).
-            for ((left_name, left), (right_name, right)) in left.iter().zip(right.iter()) {
+            let members = ordered_members(left, str::cmp).zip(ordered_members(right, str::cmp));
+            for ((left_name, left), (right_name, right)) in members {
                 let order = left_name
                     .cmp(right_name)
                     .then_with(|| compare_json_keys(left, right));
@@ -307,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn serde_json_map_iterates_in_unicode_scalar_order_for_compare_json_keys() {
+    fn object_comparison_uses_unicode_scalar_order_regardless_of_insertion_order() {
         let mut map = Map::new();
         for key in [
             "\u{10ffff}",
@@ -320,13 +319,9 @@ mod tests {
         ] {
             map.insert(key.into(), json!(1));
         }
-        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-        let mut expected = keys.clone();
-        expected.sort();
-        assert_eq!(
-            keys, expected,
-            "serde_json::Map must iterate in String::cmp order without preserve_order"
-        );
+        let keys: Vec<&str> = ordered_members(&map, str::cmp)
+            .map(|(key, _)| key.as_str())
+            .collect();
         assert_eq!(
             keys,
             vec![

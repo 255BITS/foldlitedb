@@ -310,6 +310,117 @@ def test_ordered_catalogue_runs_the_same_module_in_browser_and_native(portable_p
     assert result["replay"]["equivalent"] is True
 
 
+def test_browser_add_validates_positions_before_index_arithmetic(portable_page):
+    result = portable_page.evaluate("""async () => {
+      const {BrowserDatabase, DatabaseError} = await import('./portable/client.js');
+      const db = await BrowserDatabase.connect();
+      const payload = {metric:'x',value:2};
+      try {
+        await db.add(payload);
+        const before = await db.stats();
+        const invalid = [null, false, true, -1, 1.5, [], '0', Number.MAX_SAFE_INTEGER + 1];
+        for (const position of invalid) {
+          for (const send of [() => db.add(payload, {position}), () => db.addMany([payload], {position})]) {
+            const error = await send().catch(error => error);
+            if (!(error instanceof DatabaseError) || !error.message.includes('safe integer')) {
+              throw new Error('Expected invalid position to reject with DatabaseError');
+            }
+          }
+        }
+        const max = Number.MAX_SAFE_INTEGER;
+        const overflow = await db.addMany([payload, payload], {position:max}).catch(error => error);
+        const after = await db.stats();
+        const valid = await db.addMany([payload, payload], {position:max - 1});
+        return {before, after, rejected:overflow instanceof DatabaseError, positions:valid.documents.map(d=>d.position)};
+      } finally {db.close();}
+    }""")
+    assert result["before"] == result["after"]
+    assert result["rejected"]
+    assert result["positions"] == [2**53 - 2, 2**53 - 1]
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["byte-budget", "wasm-memory"])
+def test_playground_restores_multiple_batches_after_reload_atomically(portable_page, nested):
+    page = portable_page
+    page.get_by_role("button", name="Reset example").click()
+    page.wait_for_function("window.foldliteDemo.ready")
+    notes = "x" * 132000
+    if nested:
+        # The pair fits the byte budget, but decoding both together exhausts
+        # the view's Wasm heap. Each individual map still succeeds.
+        elem = {}
+        for _ in range(10):
+            elem = {"": elem}
+        notes = [elem] * 2396
+    for value in (1, 2):
+        payload = {"metric": "large", "value": value, "notes": notes}
+        if nested and value == 1:
+            # A zero-emission batch creates no sequence gap, so the two
+            # nested records are tried together before the adaptive split.
+            del payload["metric"]
+        page.locator("#document-file").set_input_files({
+            "name": f"{value}.json", "mimeType": "application/json", "buffer": json.dumps([payload]).encode(),
+        })
+        expect(page.locator("#document-count")).to_have_text(str(12 + value))
+    with page.expect_download() as downloaded:
+        page.get_by_role("button", name="Export documents").click()
+    exported = Path(downloaded.value.path()).read_bytes()
+    records = json.loads(exported)
+    assert len(records) == 14
+    assert (len(exported) <= 262144) == nested
+    page.reload()
+    page.wait_for_function("window.foldliteDemo?.ready")
+    before = page.evaluate("window.foldliteDemo.database.stats()")
+    # The conflict comes after a batch of new observations has already succeeded.
+    bad = [*records, {**records[0], "payload": "!" * 8192}]
+    page.locator("#document-file").set_input_files({
+        "name": "conflict.json", "mimeType": "application/json", "buffer": json.dumps(bad).encode(),
+    })
+    expect(page.locator("#playground-error")).to_contain_text("DocumentConflict")
+    assert page.evaluate("window.foldliteDemo.database.stats()") == before
+    page.locator("#document-file").set_input_files({
+        "name": "restore.json", "mimeType": "application/json", "buffer": exported,
+    })
+    expect(page.locator("#document-count")).to_have_text("14")
+    expect(page.locator("#playground-status")).to_contain_text("12 identical replays")
+    restored = page.evaluate("async () => JSON.stringify(await window.foldliteDemo.database.export())")
+    assert json.loads(restored) == records
+    rows = page.evaluate("window.foldliteDemo.database.rows({key:'large'})")
+    assert rows[0]["result"]["sum"] == (2 if nested else 3)
+
+
+def test_playground_restores_download_at_retained_byte_limit(portable_page):
+    page = portable_page
+    page.reload()
+    page.wait_for_function("window.foldliteDemo?.ready")
+    sequence = page.evaluate("""async () => {
+      const db = window.foldliteDemo.database;
+      // These pairs fit the map request but exceed it with identity fields
+      // included. Splitting them creates extra change events and makes the
+      // sequence numbers of later records take more bytes.
+      const large = {metric:'x',value:1,notes:'X'.repeat(130995)};
+      for (let i = 0; i < 63; i++) await db.addMany([large, large]);
+      await db.addMany(Array.from({length:1024}, () => ({metric:'x',value:1})));
+      const size = record => JSON.stringify(record).length; // All fields use ASCII.
+      const used = (await db.export()).reduce((total, record) => total + size(record), 0);
+      const last = {id:'last',source:'end',position:0,payload:{metric:'x',value:1,notes:''}};
+      const overhead = size({...last, sequence:(await db.stats()).sequence + 1});
+      last.payload.notes = 'X'.repeat(16 * 1024 * 1024 - used - overhead);
+      return (await db.ingest([last])).sequence;
+    }""")
+    with page.expect_download() as downloaded:
+        page.get_by_role("button", name="Export documents").click()
+    path = Path(downloaded.value.path())
+    assert path.stat().st_size == 16 * 1024 * 1024 + 1163 + 2
+    page.reload()
+    page.wait_for_function("window.foldliteDemo?.ready")
+    page.locator("#document-file").set_input_files(path)
+    expect(page.locator("#document-count")).to_have_text("1,163", timeout=30000)
+    assert page.evaluate("async () => (await window.foldliteDemo.database.stats()).sequence") == sequence
+    rows = page.evaluate("window.foldliteDemo.database.rows({key:'x'})")
+    assert rows[0]["result"]["count"] == 1151
+
+
 def test_playground_import_add_replay_export_and_mobile_layout(portable_page):
     page = portable_page
     page.get_by_role("button", name="Reset example").click()
@@ -674,11 +785,13 @@ def _guest_view_wasm(map_response: bytes):
         body = b"\x00" + code + b"\x0b"
         return _leb_u(len(body)) + body
 
-    # input JSON is {"op":"<op>",...}, so byte 7 is 'd' (100) for descriptor and 'm' (109) for map.
+    # Byte 7 is 'd' for descriptor. Browser map requests start with {"op":"map",
+    # and native map requests start with {"documents", so match 'm' or 'e'.
     exec_code = (
         b"\x41\x07\x2d\x00\x00\x41" + _leb_s(100) + b"\x46\x04\x7f"
         + b"\x41" + _leb_s(300_000) + b"\x24\x00\x41" + _leb_s(len(desc_bytes))
-        + b"\x05\x41\x07\x2d\x00\x00\x41" + _leb_s(109) + b"\x46\x04\x7f"
+        + b"\x05\x41\x07\x2d\x00\x00\x41" + _leb_s(109) + b"\x46"
+        + b"\x41\x07\x2d\x00\x00\x41" + _leb_s(101) + b"\x46\x72\x04\x7f"
         + b"\x41" + _leb_s(310_000) + b"\x24\x00\x41" + _leb_s(len(map_response))
         + b"\x05\x41" + _leb_s(320_000) + b"\x24\x00\x41" + _leb_s(len(null_bytes))
         + b"\x0b\x0b"
@@ -716,6 +829,58 @@ def _guest_view_wasm(map_response: bytes):
         + sec(11, data_payload)
     )
     return wasm.hex(), descriptor
+
+
+@pytest.mark.parametrize("literal,accepted", [
+    ("-9223372036854775809", False),
+    ("18446744073709551617", False),
+    (str(2**128 + 1), False),
+    ("-9223372036854777856", True),  # exact double below i64::MIN
+    ("-9223372036854778000", True),  # shortest JavaScript spelling of that double
+    ("18446744073709551616", True),  # exact double above u64::MAX
+    ("18446744073709552000", True),  # shortest JavaScript spelling of that double
+    (str(2**128), True),
+    (str(int(sys.float_info.max)), True),
+])
+def test_guest_integer_tokens_across_native_and_browser_hosts(portable_page, literal, accepted):
+    from foldlitedb import DatabaseError
+
+    response = b'{"ok":[[{"key":' + literal.encode() + b',"value":"18446744073709551617"}]]}'
+    binary, descriptor = _guest_view_wasm(response)
+    with PortableDatabase(":memory:", bytes.fromhex(binary)) as db:
+        if accepted:
+            assert db.preview(None)[0]["key"] == float(literal)
+            db.add(None)
+            assert next(db.rows()).key == float(literal)
+        else:
+            for operation in (db.preview, db.add):
+                with pytest.raises(DatabaseError, match="not exactly representable"):
+                    operation(None)
+            assert db.stats()["documents"] == 0
+
+    result = portable_page.evaluate("""async ({binary, descriptor}) => {
+      const {BrowserDatabase} = await import('./portable/client.js');
+      const {sha256Hex} = await import('./portable/host.js');
+      const bytes = Uint8Array.from(binary.match(/../g), p => parseInt(p, 16));
+      const db = await BrowserDatabase.connect({
+        bytes, spec: {abi: 1, module: 'guest.wasm', sha256: sha256Hex(bytes), descriptor},
+      });
+      try {
+        const errors = [];
+        let key;
+        try { key = (await db.preview(null))[0].key; } catch (err) { errors.push(err.message); }
+        try { await db.add(null); } catch (err) { errors.push(err.message); }
+        return {errors, key, documents: (await db.stats()).documents};
+      } finally { db.close(); }
+    }""", {"binary": binary, "descriptor": descriptor})
+    if accepted:
+        assert result["errors"] == []
+        assert float(result["key"]) == float(literal)
+        assert result["documents"] == 1
+    else:
+        assert len(result["errors"]) == 2
+        assert all("not exactly representable" in error for error in result["errors"])
+        assert result["documents"] == 0
 
 
 def test_browser_guest_inexact_integers_negative_zero_keys_and_cursor_error_types(portable_page):
@@ -877,6 +1042,38 @@ def test_browser_overlay_staging_atomic_multi_batch_rollback(portable_page, tmp_
             {"id": "f0", "source": "fresh", "position": 0, "payload": {"metric": "gamma", "value": 7}},
         ]})
         assert result["finalRows"] == native._call({"op": "query", "limit": 100})["rows"]
+
+
+def test_browser_split_change_cursor_cannot_expose_partial_snapshot(portable_page):
+    result = portable_page.evaluate("""async () => {
+      const {BrowserDatabase} = await import('./portable/client.js');
+      const db = await BrowserDatabase.connect();
+      try {
+        await db.addMany([{metric:'a',value:1}, {metric:'b',value:2}]);
+        const split = await db.changes(0, {limit:1});
+        const failures = [];
+        for (const op of ['query', 'documents']) {
+          try { await db.request({op, cursor:split.cursor}); }
+          catch (error) { failures.push([error.code, error.message]); }
+        }
+        await db.add({ignored:true});
+        const filtered = (await db.stats()).cursor;
+        await db.add({metric:'c',value:1});
+        const end = await db.changes(split.cursor, {limit:1});
+        const snapshot = await db.query({cursor:end.cursor});
+        const documents = await db.request({op:'documents', cursor:filtered});
+        return {failures, split, end, snapshot, documents};
+      } finally { db.close(); }
+    }""")
+    assert len(result["failures"]) == 2
+    for code, message in result["failures"]:
+        assert code == "DatabaseError"
+        assert "committed batch boundary" in message
+    assert not result["split"]["complete"]
+    assert not result["end"]["complete"]
+    assert result["end"]["rows"][0]["key"] == "b"
+    assert [row["key"] for row in result["snapshot"]["rows"]] == ["a", "b"]
+    assert len(result["documents"]["documents"]) == 3
 
 
 def test_browser_binary_search_documents_and_changes_boundaries(portable_page, tmp_path):

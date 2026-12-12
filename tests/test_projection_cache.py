@@ -158,6 +158,24 @@ def test_descriptor_change_reconstructs_progress_and_prefix_together(tmp_path, c
     assert asyncio.run(materialize(path, documents, [], view=view))[0].state == 14
 
 
+@pytest.mark.parametrize("reference", [True, 1.0], ids=["boolean", "float"])
+def test_projection_uses_typed_signature_for_restore_and_deltas(tmp_path, reference):
+    path = tmp_path / "typed.fold"
+    docs = [{"n": 1, "key": "a", "value": 2}, {"n": 2, "key": "b", "value": 3}]
+    first = ordered_fold_view(references={"option": [1]})
+    changed = ordered_fold_view(references={"option": [reference]}, factor=2)
+    asyncio.run(materialize(path, docs, [], view=first))
+    rows = asyncio.run(materialize(path, docs, [], view=changed))
+    assert [r.result for r in rows] == [4, 6]
+    docs.append({"n": 3, "key": "a", "value": 4})
+    reads = []
+    rows = asyncio.run(materialize(path, docs, reads, view=changed))
+    assert None not in reads
+    assert [r.result for r in rows] == [12, 6]
+    assert asyncio.run(materialize(path, docs, reads, view=changed)) == rows
+    assert None not in reads
+
+
 def test_empty_projection_records_descriptor_even_without_groups(tmp_path):
     path = tmp_path / "empty.fold"
     documents = [{"n": 1, "key": "total", "value": 3}]
@@ -186,6 +204,18 @@ def test_projection_uses_native_key_equality_without_reordering_contributions(tm
     assert len(rows) == 1
     assert rows[0].state == [1, 2, 3]
     assert asyncio.run(materialize(path, documents, [], view=view, max_groups=1)) == rows
+
+
+def test_rust_projection_state_uses_persisted_number_types(tmp_path):
+    path = tmp_path / "normalized.fold"
+    docs = [{"n": 1}]
+    view = View("metrics", map=lambda doc: [("key", 1.0)], reducer=RustReducer("envelope/v1"))
+    created = asyncio.run(materialize(path, docs, [], view=view))[0]
+    restored = asyncio.run(materialize(path, docs, [], view=view))[0]
+    for row in (created, restored):
+        assert type(row.state["first"]["value"]) is int
+        assert type(row.result["first"]["value"]) is int
+    assert created == restored
 
 
 def test_rust_reducer_adapter_batching_and_byte_caps():
@@ -332,3 +362,74 @@ def test_materialize_view_honors_batch_size_max_batch_bytes_and_delta_compaction
         view_docs = [d for d in db.documents() if d.source == "_view:totals"]
         assert any(d.payload.get("delta") is True for d in view_docs)
         assert any(not d.payload.get("delta", False) and d.position > 2 for d in view_docs)
+
+
+def _store_bytes(path):
+    return tuple(Path(str(path) + suffix).read_bytes() for suffix in ("", ".cache", ".lock"))
+
+
+@pytest.mark.parametrize("generation", [None, "one", "different"])
+@pytest.mark.parametrize("source", ["orders", "projection"])
+def test_materializer_refuses_unowned_log_and_preserves_its_cache(tmp_path, generation, source):
+    path = tmp_path / "orders.fold"
+    with Database(path, generation=generation) as db:
+        db.add({"metric": "orders", "value": 2}, source=source, id="important")
+        cursor = db.query().cursor
+    before = _store_bytes(path)
+    with pytest.raises(DatabaseError, match="dedicated JSONL projection"):
+        asyncio.run(materialize(path, [], []))
+    assert _store_bytes(path) == before
+    with Database(path) as db:
+        assert db.get("important", source=source).payload["value"] == 2
+        assert db.query(cursor=cursor).rows[0].result["sum"] == 2
+
+
+def test_unmarked_projection_requires_a_fresh_path(tmp_path):
+    path = tmp_path / "legacy.fold"
+    # Pre-0.6 projection stores only have a generation, like ordinary databases.
+    with Database(path, generation="one") as db:
+        db.add({"cursor": "1"}, source="projection", id="1", position=1)
+        db.add({"checkpoint": 1, "groups": [], "descriptor": {}}, source="_view:totals", id="1", position=1)
+    before = _store_bytes(path)
+    with pytest.raises(DatabaseError, match="fresh path"):
+        asyncio.run(materialize(path, [], []))
+    assert _store_bytes(path) == before
+
+
+@pytest.mark.parametrize("change", ["none", "generation", "descriptor"])
+def test_unrelated_appends_prevent_reuse_or_refresh_of_projection(tmp_path, change):
+    path = tmp_path / "mixed.fold"
+    docs = [{"n": 1, "key": "a", "value": 2}]
+    asyncio.run(materialize(path, docs, []))
+    with Database(path) as db:
+        db.add_many([{"metric": "original", "value": 7}, {"metric": "original", "value": 8}])
+    before = _store_bytes(path)
+    with pytest.raises(DatabaseError, match="dedicated JSONL projection"):
+        asyncio.run(materialize(path, docs, [], generation="two" if change == "generation" else "one",
+                                view=ordered_fold_view(version="2" if change == "descriptor" else "1")))
+    assert _store_bytes(path) == before
+
+
+def test_owned_projection_is_validated_before_refresh_and_keeps_the_same_owner(tmp_path, monkeypatch):
+    path = tmp_path / "projection.fold"
+    docs = [{"n": 1, "key": "a", "value": 2}]
+    asyncio.run(materialize(path, docs, []))
+    before = _store_bytes(path)
+    invalid = View("invalid", reducer=OrderedFold(0, lambda s, v: s + v, version="1"))
+    with pytest.raises(DatabaseError, match="map must be callable"):
+        asyncio.run(materialize(path, docs, [], generation="two", view=invalid))
+    assert _store_bytes(path) == before
+
+    opened = []
+    original = Database.__init__
+
+    def track_open(self, *args, **kwargs):
+        opened.append(kwargs.get("reset", False))
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Database, "__init__", track_open)
+    docs[0]["value"] = 9
+    rows = asyncio.run(materialize(path, docs, [], generation="two"))
+    assert rows[0].state == 9
+    assert opened == [False]
+    assert asyncio.run(materialize(path, docs, [], generation="two")) == rows

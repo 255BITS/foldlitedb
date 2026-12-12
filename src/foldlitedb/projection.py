@@ -228,12 +228,14 @@ async def materialize_jsonl_view(
 
     The source log remains authoritative: both the requested snapshot and the
     saved source boundary are validated on every call, even without a suffix.
+    Use a dedicated path. Unmarked caches from earlier releases and mixed
+    document logs are refused. Rebuild those projections at a fresh path.
     Group and time budgets make explicit historical jobs bounded. This function
     does not create a mapper process or start a background task.
     """
     import asyncio
     import time
-    from .database import Database, Document, GenerationMismatch, View, _copy
+    from .database import Database, Document
 
     if type(max_groups) is not int or not 1 <= max_groups <= 4095:
         raise ValueError("max_groups must be an integer in 1..4095")
@@ -266,39 +268,17 @@ async def materialize_jsonl_view(
             cursor, after = page.cursor, page.after
 
     await asyncio.to_thread(read_page, target_cursor, limit=1)
-    reset_occurred = False
-    try:
-        database = await asyncio.to_thread(Database, path, generation=generation)
-    except GenerationMismatch:
-        database = await asyncio.to_thread(Database, path, generation=generation, reset=True)
-        reset_occurred = True
+    database, initialized = await asyncio.to_thread(Database._open_projection, path, generation, view)
 
     advanced = False
     cache_loaded_clean = False
     try:
-        view_with_map = View(
-            view.name,
-            version=view.version,
-            map=view.map,
-            reducer=view.reducer,
-            references=view.references,
-        )
-        await asyncio.to_thread(database.register, view_with_map, _external=True)
-        # Progress and aggregate state have one descriptor. An external source
-        # remains authoritative, so a changed descriptor must reread its prefix.
         stats = await asyncio.to_thread(database.stats)
         checkpoint = stats.get("checkpoints", {}).get("projection")
-        if checkpoint is not None and not database._has_matching_external_descriptor(view.name):
-            await asyncio.to_thread(database.close)
-            database = await asyncio.to_thread(Database, path, generation=generation, reset=True)
-            reset_occurred = True
-            await asyncio.to_thread(database.register, view_with_map, _external=True)
-            stats = await asyncio.to_thread(database.stats)
-            checkpoint = stats.get("checkpoints", {}).get("projection")
 
         cache_info = stats.get("cache", {})
         cache_loaded_clean = (
-            not reset_occurred
+            not initialized
             and cache_info.get("status") == "loaded"
             and stats.get("replay_batches", 0) == 0
         )
@@ -442,7 +422,7 @@ async def materialize_jsonl_view(
             )
         return await read_groups(database)
     finally:
-        if cache_loaded_clean and not advanced and not reset_occurred:
+        if cache_loaded_clean and not advanced:
             await asyncio.to_thread(database._close_without_checkpoint)
         else:
             await asyncio.to_thread(database.close)

@@ -210,7 +210,9 @@ def test_registered_view_caches_descriptor_signature():
     with Database(":memory:", view) as db:
         entry = db._views["sigview"]
         assert isinstance(entry, _RegisteredView)
-        expected = hashlib.sha256(_json(["sigview", entry.descriptor]).encode()).hexdigest()
+        definition = {k: v for k, v in entry.descriptor.items() if k != "signature"}
+        expected = hashlib.sha256(_json(["sigview", definition]).encode()).hexdigest()
+        assert entry.descriptor["signature"] == expected
         assert entry.signature == expected
         assert entry.copy().signature == expected
         cursor = db.query().cursor

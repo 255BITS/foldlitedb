@@ -50,12 +50,14 @@ from .types import (
 
 
 def _identity(value: str, label: str) -> str:
+    if isinstance(value, str):
+        value = str.__str__(value)
     if not isinstance(value, str) or not value:
         raise DatabaseError(f"{label} must contain 1..4096 UTF-8 bytes")
     try:
         encoded = value.encode("utf-8")
     except UnicodeError as error:
-        raise DatabaseError("Portable JSON strings must contain valid Unicode scalar values") from error
+        raise DatabaseError(f"{label} must contain valid Unicode scalar values") from error
     if len(encoded) > 4096:
         raise DatabaseError(f"{label} must contain 1..4096 UTF-8 bytes")
     return value
@@ -185,7 +187,11 @@ class OrderedFold:
         return json.loads(self._initial)
 
     def add(self, state, values):
-        for value in values:
+        for index, value in enumerate(values):
+            # Within a batch each step sees the same state it would have
+            # received across a commit. The caller copies the final state.
+            if index:
+                state = _copy(state, normalize=True)
             state = self.step(state, value)
         return state
 
@@ -315,6 +321,10 @@ class Database:
     ):
         self._lock = RLock()
         self._callback_evaluating = False
+        if type(reset) is not bool:
+            raise DatabaseError("reset must be a boolean")
+        if generation is not None:
+            generation = _identity(generation, "generation")
         path_str = os.fspath(path)
 
         if view is None:
@@ -323,8 +333,8 @@ class Database:
             self.view = view
         else:
             self.view = View(view)
-        if getattr(self.view, "is_callback", False):
-            _validate_callback_view(self.view)
+        # Capture the descriptor once, before an explicit reset can discard data.
+        callback = _validate_callback_view(self.view) if getattr(self.view, "is_callback", False) else None
 
         self._views: dict[str, _RegisteredView] = {}
 
@@ -345,7 +355,6 @@ class Database:
 
         try:
             if generation is not None:
-                _identity(generation, "generation")
                 existing_gen = self.get("_generation", source="_meta")
                 if existing_gen is not None:
                     found = existing_gen.payload.get("generation") if isinstance(existing_gen.payload, dict) else None
@@ -356,8 +365,8 @@ class Database:
                 else:
                     self._ingest_records([{"id": "_generation", "source": "_meta", "position": 0, "payload": {"generation": generation}}])
 
-            if getattr(self.view, "is_callback", False):
-                self.register(self.view)
+            if callback is not None:
+                self._register_validated(*callback, external=False)
         except BaseException:
             self._close_without_checkpoint()
             raise
@@ -414,9 +423,23 @@ class Database:
         if self._callback_evaluating:
             raise DatabaseError("A view callback must not mutate its database")
 
-    def _has_matching_external_descriptor(self, name: str) -> bool:
-        entry = self._views.get(name)
-        return bool(entry is not None and entry.external_descriptor_matches)
+    @classmethod
+    def _open_projection(cls, path, generation: str, view: View):
+        """Open only a dedicated projection log, retaining ownership across refreshes."""
+        generation = _identity(generation, "generation")
+        registered, descriptor = _validate_callback_view(view)
+        database = cls(path)
+        try:
+            initialized = database._call({
+                "op": "ensure_projection", "generation": generation, "view": registered.name,
+                "signature": descriptor["signature"],
+            })
+            database._register_validated(registered, descriptor, external=True)
+            return database, initialized
+        except BaseException:
+            # In particular, do not replace an unrelated log's valid cache.
+            database._close_without_checkpoint()
+            raise
 
     @_synchronized
     def _external_view_keys(self, name: str) -> set[str]:
@@ -573,14 +596,14 @@ class Database:
             yield IngestResult(result["inserted"], result["replayed"], result["sequence"])
 
     def _canonical_key(self, key):
-        key = _copy(key)
+        key = _copy(key, normalize=True)
         # Validate from the key itself, independently of the transport envelope.
         return self._call({"op": "canonical_key", "key": key}), key
 
-    def _canonical_keys(self, keys: list[Any]) -> list[tuple[str, Any]]:
+    def _canonical_keys(self, keys: list[Any], *, _trusted: bool = False) -> list[tuple[str, Any]]:
         if not keys:
             return []
-        copied = [_copy(key) for key in keys]
+        copied = keys if _trusted else [_copy(key, normalize=True) for key in keys]
         results: list[tuple[str, Any]] = []
         for offset in range(0, len(copied), 4096):
             chunk = copied[offset:offset + 4096]
@@ -638,7 +661,7 @@ class Database:
         return restore_external_projection(self, view_name, descriptor, watermark)
 
     @_synchronized
-    def register(self, view: View, *, _external=False) -> str:
+    def register(self, view: View) -> str:
         """Attach a descriptor-bound callback projection and recover its coverage.
 
         Ordinary callback projections replay retained source batches. The external
@@ -647,28 +670,32 @@ class Database:
         """
         self._assert_mutable()
         registered, descriptor = _validate_callback_view(view)
+        return self._register_validated(registered, descriptor, external=False)
+
+    def _register_validated(self, view: View, descriptor: dict[str, Any], *, external: bool) -> str:
         previous = self._views.get(view.name)
         if previous is not None:
             previous = previous.copy()
         entry = _RegisteredView(
-            view=registered,
+            view=view,
             descriptor=descriptor,
             states={},
-            mode="external" if _external else "documents",
+            mode="external" if external else "documents",
             dirty_keys=set(),
         )
         self._views[view.name] = entry
         try:
-            if _external:
+            if external:
                 watermark = self.stats()["checkpoints"].get(f"_view:{view.name}")
                 if watermark is not None:
                     matches, restored, delta_count = self._restore_external_projection(
                         view.name, descriptor, watermark
                     )
-                    entry.external_descriptor_matches = matches
-                    if matches:
-                        entry.states = restored
-                        entry.delta_count = delta_count
+                    if not matches:
+                        raise DatabaseError("Invalid projection checkpoint chain. Rebuild at a fresh path.")
+                    entry.external_descriptor_matches = True
+                    entry.states = restored
+                    entry.delta_count = delta_count
             else:
                 saved = self._call({"op": "callback_checkpoints"}).get(view.name)
                 sequence = self.stats()["sequence"]

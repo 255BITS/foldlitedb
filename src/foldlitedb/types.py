@@ -246,7 +246,21 @@ def _encode(value: Any, *, max_depth: int = 64, sort_keys: bool = True) -> str:
         raise DatabaseError(f"Expected finite JSON values: {error}") from error
 
 
-def _clone_value(item: Any, depth: int, max_depth: int) -> Any:
+def _copy_number(value: int | float, normalize: bool) -> int | float:
+    """Optionally match the native log's canonical representation of JSON numbers."""
+    if type(value) is int:
+        if -_MAX_SAFE_INT < value < _MAX_SAFE_INT:
+            return value
+        _check_exact_int(value)
+        return float(value) if normalize else value
+    if not math.isfinite(value):
+        raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
+    if normalize and -_MAX_SAFE_INT < value < _MAX_SAFE_INT and value.is_integer():
+        return int(value)
+    return value
+
+
+def _clone_value(item: Any, depth: int, max_depth: int, normalize: bool) -> Any:
     if depth > max_depth:
         raise DatabaseError("Portable JSON nesting exceeds 64")
     t = type(item)
@@ -254,14 +268,8 @@ def _clone_value(item: Any, depth: int, max_depth: int) -> Any:
         if not item.isascii():
             _check_str(item)
         return item
-    if t is int:
-        if not (-_MAX_SAFE_INT <= item <= _MAX_SAFE_INT):
-            _check_exact_int(item)
-        return item
-    if t is float:
-        if not math.isfinite(item):
-            raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
-        return item
+    if t is int or t is float:
+        return _copy_number(item, normalize)
     if item is None or t is bool:
         return item
     if t is list or t is tuple:
@@ -278,18 +286,12 @@ def _clone_value(item: Any, depth: int, max_depth: int) -> Any:
                 if not child.isascii():
                     _check_str(child)
                 append(child)
-            elif ct is int:
-                if not (-_MAX_SAFE_INT <= child <= _MAX_SAFE_INT):
-                    _check_exact_int(child)
-                append(child)
-            elif ct is float:
-                if not math.isfinite(child):
-                    raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
-                append(child)
+            elif ct is int or ct is float:
+                append(_copy_number(child, normalize))
             elif child is None or ct is bool:
                 append(child)
             else:
-                append(_clone_value(child, next_depth, max_depth))
+                append(_clone_value(child, next_depth, max_depth, normalize))
         return out_list
     if t is dict:
         if not item:
@@ -305,7 +307,7 @@ def _clone_value(item: Any, depth: int, max_depth: int) -> Any:
                     _check_str(key)
                 plain_key = key
             elif isinstance(key, str):
-                plain_key = str(key)
+                plain_key = str.__str__(key)
                 _check_str(plain_key)
             else:
                 raise DatabaseError("JSON object keys must be strings")
@@ -314,35 +316,28 @@ def _clone_value(item: Any, depth: int, max_depth: int) -> Any:
                 if not child.isascii():
                     _check_str(child)
                 out[plain_key] = child
-            elif ct is int:
-                if not (-_MAX_SAFE_INT <= child <= _MAX_SAFE_INT):
-                    _check_exact_int(child)
-                out[plain_key] = child
-            elif ct is float:
-                if not math.isfinite(child):
-                    raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
-                out[plain_key] = child
+            elif ct is int or ct is float:
+                out[plain_key] = _copy_number(child, normalize)
             elif child is None or ct is bool:
                 out[plain_key] = child
             else:
-                out[plain_key] = _clone_value(child, next_depth, max_depth)
-        return out
+                out[plain_key] = _clone_value(child, next_depth, max_depth, normalize)
+        # Native checkpoint objects iterate in Unicode code point order.
+        # A subsequent fold step or finalizer may inspect that order.
+        return dict(sorted(out.items())) if normalize and len(out) > 1 else out
     if isinstance(item, int):
-        plain_int = int(item)
-        _check_exact_int(plain_int)
-        return plain_int
+        return _copy_number(int(item), normalize)
     if isinstance(item, float):
-        plain_float = float(item)
-        if not math.isfinite(plain_float):
-            raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
-        return plain_float
+        return _copy_number(float(item), normalize)
     if isinstance(item, str):
-        plain_str = str(item)
+        # String subclasses (notably str + Enum) may override their display
+        # text. The native bridge and JSON encoding use the actual contents.
+        plain_str = str.__str__(item)
         _check_str(plain_str)
         return plain_str
     if isinstance(item, (list, tuple)):
         next_depth = depth + 1
-        return [_clone_value(child, next_depth, max_depth) for child in item]
+        return [_clone_value(child, next_depth, max_depth, normalize) for child in item]
     if isinstance(item, dict):
         next_depth = depth + 1
         out = {}
@@ -351,36 +346,29 @@ def _clone_value(item: Any, depth: int, max_depth: int) -> Any:
                 raise DatabaseError("Portable JSON nesting exceeds 64")
             if not isinstance(key, str):
                 raise DatabaseError("JSON object keys must be strings")
-            plain_key = str(key)
+            plain_key = str.__str__(key)
             _check_str(plain_key)
-            out[plain_key] = _clone_value(child, next_depth, max_depth)
-        return out
+            out[plain_key] = _clone_value(child, next_depth, max_depth, normalize)
+        return dict(sorted(out.items())) if normalize and len(out) > 1 else out
     raise DatabaseError(
         f"Expected finite JSON values: Object of type {t.__name__} is not JSON serializable"
     )
 
 
-def _copy(value: Any, *, max_depth: int = 64) -> Any:
-    """Validate portable JSON semantics and return an independent deep copy."""
+def _copy(value: Any, *, max_depth: int = 64, normalize: bool = False) -> Any:
+    """Copy portable JSON, optionally matching persisted numbers and object order."""
     t = type(value)
-    if t is int:
-        if -_MAX_SAFE_INT <= value <= _MAX_SAFE_INT:
-            return value
-        _check_exact_int(value)
-        return value
+    if t is int or t is float:
+        return _copy_number(value, normalize)
     if t is str:
         if value.isascii():
             return value
         _check_str(value)
         return value
-    if t is float:
-        if math.isfinite(value):
-            return value
-        raise DatabaseError("Expected finite JSON values: Out of range float values are not JSON compliant")
     if value is None or t is bool:
         return value
     try:
-        return _clone_value(value, 0, max_depth)
+        return _clone_value(value, 0, max_depth, normalize)
     except RecursionError as error:
         raise DatabaseError("Portable JSON nesting is too deep") from error
 

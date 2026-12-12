@@ -1,6 +1,7 @@
 //! An immutable native document log with disposable portable Wasm view caches.
 mod callback;
 mod json;
+mod projection;
 mod query;
 pub mod reducer;
 mod runtime;
@@ -225,7 +226,7 @@ impl Engine {
     pub fn open_with_options(path: &str, module_bytes: &[u8], reset: bool) -> Result<Self> {
         let runtime = Runtime::new(module_bytes)?;
         let module_sha256 = format!("{:x}", Sha256::digest(module_bytes));
-        let mut storage = Storage::open_with_options(path, reset, false)?;
+        let mut storage = Storage::open_with_options(path, reset)?;
         let (candidate, mut cache_status, cache_bytes) = if reset {
             match &storage {
                 Storage::Disk(_) => (None, "missing".into(), 0),
@@ -375,6 +376,7 @@ impl Engine {
             .ok_or_else(|| EngineError::database("Request requires an op string"))?;
         match op {
             "ingest" => self.ingest(request),
+            "ensure_projection" => self.ensure_projection(&request),
             "prepare_ingest" => self.prepare_ingest(request),
             "commit_prepared" => self.commit_prepared(&request).map_err(Into::into),
             "cancel_prepared" => {
@@ -386,7 +388,12 @@ impl Engine {
             "set_callback_checkpoints" => {
                 self.prepared = None;
                 let checkpoints = callback_checkpoints(&request, self.state.sequence)?;
-                let updates = callback_updates(&request, self.state.sequence)?;
+                let updates = callback_updates(
+                    &request,
+                    self.state.sequence,
+                    &self.state.callback_checkpoints,
+                    &checkpoints,
+                )?;
                 self.state.callback_checkpoints.extend(checkpoints);
                 apply_callback_updates(&mut self.state.callback_checkpoints, updates);
                 Ok(json!({"updated":true}))
@@ -494,15 +501,27 @@ impl Engine {
         )
     }
 
-    fn parse_cursor(
-        &self,
-        value: Option<&Value>,
-        current: u64,
-        allow_start: bool,
-    ) -> TypedResult<u64> {
+    // Return the number of complete batches in this prefix. A replay can
+    // resume at this index without scanning the entire batch list per call.
+    fn batch_count_at(&self, sequence: u64) -> Option<usize> {
+        if sequence == self.state.sequence {
+            return Some(self.state.batches.len());
+        }
+        if sequence == 0 {
+            return Some(0);
+        }
+        self.state
+            .batches
+            .binary_search_by_key(&sequence, |batch| batch.sequence)
+            .ok()
+            .map(|index| index + 1)
+    }
+
+    fn parse_cursor(&self, value: Option<&Value>, for_changes: bool) -> TypedResult<u64> {
+        let current = self.state.sequence;
         match value {
-            None | Some(Value::Null) => Ok(if allow_start { 0 } else { current }),
-            Some(Value::Number(n)) if allow_start && n.as_u64() == Some(0) => Ok(0),
+            None | Some(Value::Null) => Ok(if for_changes { 0 } else { current }),
+            Some(Value::Number(n)) if for_changes && n.as_u64() == Some(0) => Ok(0),
             Some(Value::String(cursor)) => {
                 let prefix = format!("{}:{}:", self.state.generation, self.module_sha256);
                 let sequence = cursor
@@ -517,6 +536,13 @@ impl Engine {
                 if sequence > current {
                     return Err(EngineError::cursor_expired(
                         "Cursor is ahead of this database",
+                    ));
+                }
+                // A change page can end partway through a batch's group updates.
+                // Only a complete batch can identify a snapshot of the database.
+                if !for_changes && self.batch_count_at(sequence).is_none() {
+                    return Err(EngineError::database(
+                        "Snapshot cursor must identify a committed batch boundary",
                     ));
                 }
                 Ok(sequence)
@@ -600,7 +626,12 @@ impl Engine {
         }
         let stage = prepared.stage;
         let checkpoints = callback_checkpoints(request, stage.sequence)?;
-        let updates = callback_updates(request, stage.sequence)?;
+        let updates = callback_updates(
+            request,
+            stage.sequence,
+            &self.state.callback_checkpoints,
+            &checkpoints,
+        )?;
         let response = json!({"documents":stage.resolved,"inserted":stage.documents.len(),
             "replayed":stage.replayed,"sequence":stage.sequence,"cursor":self.cursor(stage.sequence)});
         if !stage.documents.is_empty() {
@@ -620,44 +651,23 @@ impl Engine {
             .map(|v| safe_integer(v, "batch coverage"))
             .transpose()?
             .unwrap_or(0);
-        let snapshot = self.parse_cursor(request.get("cursor"), self.state.sequence, false)?;
-        if snapshot != 0
-            && !self
-                .state
-                .batches
-                .iter()
-                .any(|batch| batch.sequence == snapshot)
-        {
-            return Err(EngineError::database(
-                "Callback snapshot must identify a committed batch boundary",
-            ));
-        }
-        if since > snapshot
-            || (since != 0 && !self.state.batches.iter().any(|b| b.sequence == since))
-        {
+        let snapshot = self.parse_cursor(request.get("cursor"), false)?;
+        let Some(index) = self.batch_count_at(since).filter(|_| since <= snapshot) else {
             return Err(EngineError::database(
                 "Callback coverage must identify a committed batch boundary",
             ));
-        }
-        let index = self
-            .state
-            .batches
-            .partition_point(|batch| batch.sequence <= since);
-        let Some(batch) = self
-            .state
-            .batches
-            .get(index)
-            .filter(|batch| batch.sequence <= snapshot)
-        else {
-            return Ok(json!({"documents":[],"sequence":since,"complete":true}));
         };
+        if since == snapshot {
+            return Ok(json!({"documents":[],"sequence":since,"complete":true}));
+        }
+        let batch = &self.state.batches[index];
         let start = index
             .checked_sub(1)
             .map(|i| self.state.batches[i].documents)
             .unwrap_or(0);
         Ok(
             json!({"documents":self.state.documents[start..batch.documents].iter().map(document_value).collect::<Vec<_>>(),
-            "sequence":batch.sequence,"complete":self.state.batches.get(index+1).is_none_or(|next| next.sequence > snapshot)}),
+            "sequence":batch.sequence,"complete":batch.sequence == snapshot}),
         )
     }
 
@@ -709,7 +719,7 @@ impl Engine {
     }
 
     fn query(&self, request: &Value) -> TypedResult<Value> {
-        let snapshot = self.parse_cursor(request.get("cursor"), self.state.sequence, false)?;
+        let snapshot = self.parse_cursor(request.get("cursor"), false)?;
         let cursor = self.cursor(snapshot);
         let limit = page_limit(request)?;
         let selector = Selector::parse(request)?;
@@ -750,7 +760,7 @@ impl Engine {
 
     fn changes(&self, request: &Value) -> TypedResult<Value> {
         let current = self.state.sequence;
-        let since = self.parse_cursor(request.get("since"), current, true)?;
+        let since = self.parse_cursor(request.get("since"), true)?;
         let limit = page_limit(request)?;
         let start = self.state.history.partition_point(|v| v.sequence <= since);
         let mut rows = self.state.history[start..]
@@ -769,7 +779,7 @@ impl Engine {
     }
 
     fn documents(&self, request: &Value) -> TypedResult<Value> {
-        let snapshot = self.parse_cursor(request.get("cursor"), self.state.sequence, false)?;
+        let snapshot = self.parse_cursor(request.get("cursor"), false)?;
         let cursor = self.cursor(snapshot);
         let limit = page_limit(request)?;
         let after = parse_after(request, &cursor)?;
