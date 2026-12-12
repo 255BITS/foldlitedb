@@ -422,6 +422,12 @@ class ChangePage:
 
 
 @dataclass(frozen=True)
+class FilteredChangePage(ChangePage):
+    """A selector-bound page and the number of versions examined for it."""
+    scanned: int
+
+
+@dataclass(frozen=True)
 class IngestResult:
     inserted: int
     replayed: int
