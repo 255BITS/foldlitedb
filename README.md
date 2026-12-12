@@ -232,7 +232,7 @@ states that can be combined correctly. Inputs and state are explicit, and views
 must be deterministic. An ordered fold must give equivalent state when the same
 contributions are split across successive batches.
 
-Rebuild the two bundled examples with a Node.js runtime matching `^22.23.4 || ^24.22.1 || >=26.12.1`:
+Rebuild the two bundled examples with a Node.js runtime matching `^22.24.0 || ^24.24.0 || >=26.15.0`:
 
 ```sh
 npm ci --prefix views
