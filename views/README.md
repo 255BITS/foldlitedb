@@ -5,7 +5,7 @@ runs in the Rust host and a browser worker. The Rust host owns an immutable docu
 browser host owns in-memory documents and groups. Both own batching, identity,
 checkpoints, and replay. Modules receive explicit inputs and return JSON outputs.
 
-Build with Node.js 20 or newer:
+Build with a Node.js version matching `^22.23.4 || ^24.22.1 || >=26.12.1`.
 
 ```sh
 npm ci --prefix views
@@ -29,8 +29,8 @@ custom module, its build command, Python usage, and a
 static browser page. The sketch below illustrates the map; it is not a complete
 compilable view until the reducer methods are implemented.
 
-`npm run build` compiles exactly `metrics` and `catalogue`. Build your own source
-with:
+`npm run build` compiles `metrics`, `catalogue` and the internal `documents` module.
+Use `build:view` for your own source.
 
 ```sh
 npm run build:view --prefix views -- assembly/examples/metric-totals.ts --out-dir .build

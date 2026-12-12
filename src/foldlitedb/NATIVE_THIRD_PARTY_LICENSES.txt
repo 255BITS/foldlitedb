@@ -8534,7 +8534,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-=== wasmi 2.0.0 (MIT/Apache-2.0) ===
+=== wasmi 2.0.6 (MIT/Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -8773,13 +8773,13 @@ DEALINGS IN THE SOFTWARE.
 
 SOURCES.txt
 
-Wasmi 2.0.0 published crates omit the workspace license files.
+Wasmi 2.0.6 published crates omit the workspace license files.
 Retrieved from the exact upstream commit recorded in .cargo_vcs_info.json:
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-MIT
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-APACHE
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-MIT
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-APACHE
 
 
-=== wasmi_collections 2.0.0 (MIT/Apache-2.0) ===
+=== wasmi_collections 2.0.6 (MIT/Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -9018,13 +9018,13 @@ DEALINGS IN THE SOFTWARE.
 
 SOURCES.txt
 
-Wasmi 2.0.0 published crates omit the workspace license files.
+Wasmi 2.0.6 published crates omit the workspace license files.
 Retrieved from the exact upstream commit recorded in .cargo_vcs_info.json:
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-MIT
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-APACHE
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-MIT
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-APACHE
 
 
-=== wasmi_core 2.0.0 (MIT/Apache-2.0) ===
+=== wasmi_core 2.0.6 (MIT/Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -9263,13 +9263,13 @@ DEALINGS IN THE SOFTWARE.
 
 SOURCES.txt
 
-Wasmi 2.0.0 published crates omit the workspace license files.
+Wasmi 2.0.6 published crates omit the workspace license files.
 Retrieved from the exact upstream commit recorded in .cargo_vcs_info.json:
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-MIT
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-APACHE
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-MIT
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-APACHE
 
 
-=== wasmi_ir 2.0.0 (MIT/Apache-2.0) ===
+=== wasmi_ir 2.0.6 (MIT/Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -9508,10 +9508,10 @@ DEALINGS IN THE SOFTWARE.
 
 SOURCES.txt
 
-Wasmi 2.0.0 published crates omit the workspace license files.
+Wasmi 2.0.6 published crates omit the workspace license files.
 Retrieved from the exact upstream commit recorded in .cargo_vcs_info.json:
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-MIT
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-APACHE
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-MIT
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-APACHE
 
 
 === wasmparser 0.228.0 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) ===

@@ -579,6 +579,60 @@ fn an_existing_log_or_unrelated_file_in_a_sidecar_is_not_overwritten() {
 
 #[cfg(unix)]
 #[test]
+fn new_log_via_directory_alias_keeps_its_cache_with_the_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("original");
+    let other = directory.path().join("other");
+    let alias = directory.path().join("alias");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&original, &alias).unwrap();
+    let mut owner = open(&alias.join("events.fold"));
+    add(&mut owner, "one", 1);
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    call(&mut owner, json!({"op":"close"}));
+    assert!(original.join("events.fold.cache").is_file());
+    assert!(!other.join("events.fold.cache").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_replacement_respects_private_log_and_cache_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private.fold");
+    let cache = sibling(&path, ".cache");
+    let mut owner = open(&path);
+    add(&mut owner, "one", 1);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    call(&mut owner, json!({"op":"close"}));
+    let mode = || fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+
+    // An owner may have deliberately restricted the checkpoint even further.
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o400)).unwrap();
+    let mut reopened = open(&path);
+    assert_eq!(
+        call(&mut reopened, json!({"op":"stats"}))["cache"]["status"],
+        "loaded"
+    );
+    add(&mut reopened, "two", 2);
+    call(&mut reopened, json!({"op":"checkpoint"}));
+    assert_eq!(mode(), 0o400);
+    call(&mut reopened, json!({"op":"close"}));
+    assert_eq!(mode(), 0o400);
+    assert_eq!(
+        call(&mut open(&path), json!({"op":"stats"}))["documents"],
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn sidecar_symbolic_links_cannot_redirect_checkpoint_or_ownership_writes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data");

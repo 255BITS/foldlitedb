@@ -1,4 +1,4 @@
-Wasmi 2.0.0 published crates omit the workspace license files.
+Wasmi 2.0.6 published crates omit the workspace license files.
 Retrieved from the exact upstream commit recorded in .cargo_vcs_info.json:
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-MIT
-https://raw.githubusercontent.com/wasmi-labs/wasmi/2970aa871cc1001b57b267ccecdcd1e42306199e/LICENSE-APACHE
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-MIT
+https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-APACHE

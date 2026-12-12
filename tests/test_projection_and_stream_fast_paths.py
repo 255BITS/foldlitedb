@@ -33,7 +33,7 @@ def _initial_state():
 
 
 def test_read_jsonl_page_no_cursors_matches_with_cursors_across_line_lengths(tmp_path):
-    """Deferred end-of-page anchor hashing produces identical cursors for short, exact-256, and long lines."""
+    """Callbacks and encoded cursors agree across page and anchor boundaries."""
     path = tmp_path / "events.jsonl"
     rows = [
         {"n": 1, "pad": "a"},
@@ -44,12 +44,15 @@ def test_read_jsonl_page_no_cursors_matches_with_cursors_across_line_lengths(tmp
         {"n": 6, "pad": "☃" * 40},   # multi-byte UTF-8
     ]
     raw_lines = [json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n" for row in rows]
-    path.write_bytes(b"".join(raw_lines) + b'{"partial":')
+    data = b"".join(raw_lines) + b'{"partial":'
+    path.write_bytes(data)
 
     def consume(raw, saved):
         doc = load_json(raw)
         assert doc["n"] == saved["last"] + 1
-        return doc, {"last": doc["n"]}
+        offset = saved["offset"]
+        assert saved["anchor"] == hashlib.sha256(data[max(0, offset - 256):offset]).hexdigest()
+        return doc, {"last": doc["n"], "previous_anchor": saved["anchor"]}
 
     for limit in (1, 2, 3, 10):
         for bind_file in (False, True):

@@ -90,8 +90,21 @@ pub(crate) fn callback_checkpoints(
 pub(crate) fn callback_updates(
     request: &Value,
     sequence: u64,
+    current: &BTreeMap<String, CallbackCheckpoint>,
+    replacements: &BTreeMap<String, CallbackCheckpoint>,
 ) -> Result<BTreeMap<String, CallbackCheckpoint>> {
-    parse_callback_checkpoint_map(request, "callback_updates", sequence)
+    let updates = parse_callback_checkpoint_map(request, "callback_updates", sequence)?;
+    // A delta covers only touched keys. Never accept it as a replacement for
+    // an incompatible base, even when it would be the only group in the delta.
+    // Check before the source batch is appended so the caller can replay.
+    for (name, delta) in &updates {
+        if let Some(base) = replacements.get(name).or_else(|| current.get(name)) {
+            if base.format != delta.format || base.descriptor != delta.descriptor {
+                return Err("Callback delta requires a matching checkpoint descriptor".into());
+            }
+        }
+    }
+    Ok(updates)
 }
 
 pub(crate) fn apply_callback_updates(
@@ -100,13 +113,11 @@ pub(crate) fn apply_callback_updates(
 ) {
     for (name, delta) in updates {
         match target.get_mut(&name) {
-            Some(existing)
-                if existing.format == delta.format && existing.descriptor == delta.descriptor =>
-            {
+            Some(existing) => {
                 existing.sequence = delta.sequence;
                 existing.groups.extend(delta.groups);
             }
-            _ => {
+            None => {
                 target.insert(name, delta);
             }
         }

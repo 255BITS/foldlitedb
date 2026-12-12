@@ -78,7 +78,13 @@ export class BrowserDatabase {
   add(payload, options = {}) { return this.addMany([payload], options).then(result => result.documents[0]); }
   addMany(payloads, options = {}) {
     if (!Array.isArray(payloads)) return Promise.reject(new DatabaseError('Payloads must be an array'));
-    const documents = payloads.map((payload, index) => ({...options, payload, ...(options.position === undefined ? {} : {position: options.position + index})}));
+    const {position, ...fields} = options;
+    if (position !== undefined && (!Number.isSafeInteger(position) || position < 0 ||
+        payloads.length - 1 > Number.MAX_SAFE_INTEGER - position)) {
+      return Promise.reject(new DatabaseError('Source position must be a nonnegative safe integer for every document'));
+    }
+    const documents = payloads.map((payload, index) => position === undefined
+      ? {...fields, payload} : {...fields, payload, position: position + index});
     return this.ingest(documents);
   }
   ingest(documents) { return this.request({op: 'ingest', documents}); }

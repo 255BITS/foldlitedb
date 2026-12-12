@@ -201,6 +201,27 @@ def test_continuation_with_an_outside_key_is_rejected(mixed_db):
         mixed_db.query(prefix=["sales"], cursor=first.cursor, after=json.dumps(token))
 
 
+def test_split_change_cursor_cannot_expose_partial_snapshot_after_reopen(tmp_path):
+    path = tmp_path / "split.fold"
+    with Database(path) as db:
+        db.add_many([{"metric": key, "value": 1} for key in ("a", "b")])
+        split = db.changes(since=0, limit=1)
+        assert not split.complete
+        assert_keys(split.rows, ["a"])
+        with pytest.raises(DatabaseError, match="committed batch boundary"):
+            db.query(cursor=split.cursor)
+        db.add({"metric": "c", "value": 1})
+    with Database(path) as db:
+        with pytest.raises(DatabaseError, match="committed batch boundary"):
+            db.query(cursor=split.cursor, start_key="a")
+        end = db.changes(since=split.cursor, limit=1)
+        assert_keys(end.rows, ["b"])
+        # The change feed still has rows, but this page ended on a real boundary.
+        assert not end.complete
+        assert_keys(db.query(cursor=end.cursor).rows, ["a", "b"])
+        assert_keys(db.changes(since=end.cursor).rows, ["c"])
+
+
 def test_stable_range_snapshot_survives_appends_and_reopen(tmp_path, string_view):
     path = tmp_path / "range.fold"
     selector = {"start_key": "b", "end_key": "e", "inclusive_end": False}

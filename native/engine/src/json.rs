@@ -1,6 +1,7 @@
 //! Portable JSON validation, numeric normalization, and canonical encoding.
 use crate::{Result, MAX_JSON_DEPTH, MAX_PAGE, MAX_SAFE_SEQUENCE};
 use serde_json::{Map, Number, Value};
+use std::cmp::Ordering;
 
 pub(crate) fn validate_json(value: &Value, depth: usize) -> Result<()> {
     if depth > MAX_JSON_DEPTH {
@@ -199,6 +200,30 @@ fn write_escaped_json_string(value: &str, output: &mut String) {
     output.push('"');
 }
 
+/// A consumer can enable `serde_json/preserve_order` for the whole dependency
+/// graph. Check the actual order so already sorted objects need no allocation.
+pub(crate) fn ordered_members(
+    object: &Map<String, Value>,
+    compare: impl Fn(&str, &str) -> Ordering,
+) -> impl Iterator<Item = (&String, &Value)> {
+    let mut direct = Some(object.iter());
+    let mut sorted = Vec::new();
+    if !object.keys().is_sorted_by(|a, b| compare(a, b).is_le()) {
+        direct = None;
+        sorted.extend(object);
+        sorted.sort_unstable_by(|(a, _), (b, _)| compare(a, b));
+    }
+    direct.into_iter().flatten().chain(sorted)
+}
+
+fn compare_utf16(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() || b.is_ascii() {
+        a.cmp(b)
+    } else {
+        a.encode_utf16().cmp(b.encode_utf16())
+    }
+}
+
 /// Canonical JSON keys use JavaScript numeric formatting and UTF-16 property order.
 /// This makes compound keys equal across Rust, Python and browser hosts.
 pub fn canonical_json(value: &Value) -> Result<String> {
@@ -225,36 +250,14 @@ pub fn canonical_json(value: &Value) -> Result<String> {
                 output.push(']');
             }
             Value::Object(values) => {
-                // `serde_json::Map` without `preserve_order` is a `BTreeMap`
-                // sorted by UTF-8 / Unicode scalar order. UTF-8 order equals
-                // UTF-16 code-unit order for all characters < U+E000 (whose
-                // UTF-8 bytes are strictly < 0xEE). Only objects with > 1 key
-                // containing a byte >= 0xEE need a UTF-16 re-sort.
-                let needs_utf16_sort = values.len() > 1
-                    && values
-                        .keys()
-                        .any(|key| key.as_bytes().iter().any(|&b| b >= 0xEE));
                 output.push('{');
-                if !needs_utf16_sort {
-                    for (index, (key, value)) in values.iter().enumerate() {
-                        if index > 0 {
-                            output.push(',');
-                        }
-                        write_escaped_json_string(key, output);
-                        output.push(':');
-                        write(value, output, ryu_buf)?;
+                for (index, (key, value)) in ordered_members(values, compare_utf16).enumerate() {
+                    if index > 0 {
+                        output.push(',');
                     }
-                } else {
-                    let mut entries: Vec<(&String, &Value)> = values.iter().collect();
-                    entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-                    for (index, (key, value)) in entries.into_iter().enumerate() {
-                        if index > 0 {
-                            output.push(',');
-                        }
-                        write_escaped_json_string(key, output);
-                        output.push(':');
-                        write(value, output, ryu_buf)?;
-                    }
+                    write_escaped_json_string(key, output);
+                    output.push(':');
+                    write(value, output, ryu_buf)?;
                 }
                 output.push('}');
             }
@@ -367,7 +370,7 @@ mod tests {
             "{\"ascii\":0,\"\u{d7ff}\":1,\"\u{10000}\":2,\"\u{10ffff}\":3,\"\u{e000}\":4,\"\u{ffff}\":5}"
         );
 
-        // Nested objects mix fast-path (< U+E000) and slow-path (>= U+E000) keys.
+        // Nested objects can independently require reordering.
         let nested = json!({
             "b": {"\u{e000}": "pua", "\u{1f600}": "emoji"},
             "a": {"\u{d7ff}": "high-bmp", "z": "ascii"},

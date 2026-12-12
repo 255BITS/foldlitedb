@@ -2,10 +2,27 @@
 
 Release dates below are UTC publication dates. See the
 [step-by-step upgrade guide](https://255bits.github.io/foldlitedb/upgrading.html)
-before moving existing databases to 0.5.0. Each version links its GitHub release;
+before moving existing databases to 0.6.0. Each version links its GitHub release;
 the 0.2.0 release also includes a receipt for its tested distributions.
 
 ## Unreleased
+
+## [0.6.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.6.0) — 2026-12-12
+
+### Upgrading
+
+- Existing `FOLDLOG2` document logs open directly. Allow time for a one-time replay of ordinary callback checkpoints and get a fresh callback snapshot.
+- **Use a new dedicated path for `materialize_jsonl_view`** and rebuild from the external stream. The helper refuses to replace an ordinary database, mixed log or unmarked projection from a previous release. Only a verified projection can refresh in place.
+- Pass a boolean for `reset`. A supplied generation must be a nonempty string of at most 4096 UTF-8 bytes. Use partial change cursors only to resume changes.
+
+### Fixes
+
+- Keep native file operations tied to the original directory and guard migration cleanup against path replacement. Sync recovered frames before acknowledging retries. Limit Unix log and cache permissions and validate arguments before a destructive reset.
+- Bind callback checkpoints, deltas and cursors to typed reference signatures. Normalize numeric state and dictionary order across live updates and replay. Capture mutable keys at emission, use the underlying string for enum selectors and locate callback batches by binary search.
+- Validate JSONL replay progress and watermarks, deliver queued overflow gaps and keep consumption anchors aligned even when returning no per-record cursors.
+- Validate browser positions before coercion. Restore large playground exports in bounded batches using a separate worker so failed restores leave the active database intact.
+- Reject inexact guest integer tokens beyond 64 bits in both hosts. Preserve Rust object identity and ordering with either `serde_json` object backend.
+- Upgrade to Wasmi 2.0.6 for fresh Rust consumers and compile eagerly for consistent fuel use. Test custom views near their fuel limits on a cold rebuild. CI now checks independent Rust consumers, the upgrade guide and the SDK guide.
 
 ## [0.5.2](https://github.com/255BITS/foldlitedb/releases/tag/v0.5.2) — 2026-12-03
 
@@ -16,7 +33,7 @@ the 0.2.0 release also includes a receipt for its tested distributions.
 - Optimize `materialize_jsonl_view`, `RustReducer`, and external callback projections (`src/foldlitedb/projection.py`, `src/foldlitedb/database.py`, `src/foldlitedb/_callbacks.py`) with type-safe memoized key canonicalization, single-pass positioned contribution copy/byte-sizing, cached `RustReducer.identity()`, single-batch `RustReducer.add()` sizing, whole-page `cursor_position` checks, direct `_external_view_keys` lookup (skipping redundant pre-loop `read_groups`), off-event-loop page mapping (`asyncio.to_thread`), `limit=1024` delta-chain restore, trusted internal handoffs, and skipping redundant `.cache` rewrites on clean unchanged warm reopens.
 - Existing 0.5.0 and 0.5.1 logs, caches, and portable views remain directly compatible.
 
-## 0.5.1
+## [0.5.1](https://github.com/255BITS/foldlitedb/releases/tag/v0.5.1) — 2026-12-02
 
 - Update the native Python extension to PyO3 0.29.3 and rustix 1.1.6, and refresh the bundled native license notices.
 - Existing 0.5.0 logs and portable views are compatible with this patch.

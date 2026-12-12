@@ -36,11 +36,10 @@ class _RegisteredView:
     dirty: bool = False
     dirty_keys: set[str] | None = None
     delta_count: int = 0
-    signature: str = ""
 
-    def __post_init__(self) -> None:
-        if not self.signature:
-            self.signature = _view_signature(self.view.name, self.descriptor)
+    @property
+    def signature(self) -> str:
+        return self.descriptor["signature"]
 
     def copy(self) -> _RegisteredView:
         return _RegisteredView(
@@ -52,7 +51,6 @@ class _RegisteredView:
             dirty=self.dirty,
             dirty_keys=set(self.dirty_keys) if self.dirty_keys is not None else None,
             delta_count=self.delta_count,
-            signature=self.signature,
         )
 
 
@@ -64,8 +62,13 @@ def validate_callback_view(view: Any, identity_fn: Any, view_cls: Any) -> tuple[
     if any(not callable(getattr(view.reducer, method, None))
            for method in ("identity", "add", "finalize")):
         raise DatabaseError("View reducer must implement identity, add, and finalize")
-    descriptor = _copy({"version": view.version, "references": view.references,
+    descriptor = _copy({"callback_format": 2, "version": view.version, "references": view.references,
                         "reducer": getattr(view.reducer, "descriptor", str(view.reducer))})
+    # Capture typed JSON *before* projection payload normalization. Python
+    # equality conflates True, 1 and 1.0, and the log normalizes 1.0 to 1.
+    # Persist the same signature used by cursors in every checkpoint and delta.
+    # Older checkpoints lack it and must replay under the new state rules.
+    descriptor["signature"] = _view_signature(view.name, descriptor)
     registered = view_cls(view.name, version=view.version, map=view.map,
                           reducer=view.reducer, references=descriptor["references"])
     return registered, descriptor
@@ -80,7 +83,7 @@ def callback_checkpoint(db: Any, name: str, state_map: dict[str, tuple[Any, Any,
             evaluating = db._callback_evaluating
             db._callback_evaluating = True
             try:
-                result = _copy(entry.view.reducer.finalize(_clone_trusted(state)))
+                result = _copy(entry.view.reducer.finalize(_clone_trusted(state)), normalize=True)
             finally:
                 db._callback_evaluating = evaluating
             state_map[canon_key] = (key, state, result, row_sequence)
@@ -101,13 +104,15 @@ def collect_view_emissions(db: Any, view: Any, documents: list[dict[str, Any]], 
         for ordinal, (key, contribution) in enumerate(view.map(doc)):
             if len(raw_items) >= 4096:
                 raise DatabaseError("A callback batch may emit at most 4096 contributions")
+            # Snapshot both fields before prepare or the next yield can mutate them.
+            key = _copy(key, normalize=True)
             contribution = _copy(contribution)
             if has_prepare:
                 contribution = _copy(view.reducer.prepare(contribution, doc, ordinal))
             raw_items.append((key, contribution))
     if not raw_items:
         return {}
-    canonicalized = db._canonical_keys([item[0] for item in raw_items])
+    canonicalized = db._canonical_keys([item[0] for item in raw_items], _trusted=True)
     emissions: dict[str, tuple[Any, list[Any]]] = {}
     for (canon_key, key), (_, contribution) in zip(canonicalized, raw_items, strict=True):
         group = emissions.get(canon_key)
@@ -153,10 +158,11 @@ def stage_callbacks(
             emissions = collect_view_emissions(db, view, documents, copy_payload=(index < last_index))
             for canon_key, (key, contributions) in sorted(emissions.items()):
                 existing = source_map.get(canon_key)
-                current = _clone_trusted(existing[1]) if existing is not None else _copy(reducer.identity())
-                state = _copy(reducer.add(current, contributions))
+                current = (_clone_trusted(existing[1]) if existing is not None
+                           else _copy(reducer.identity(), normalize=True))
+                state = _copy(reducer.add(current, contributions), normalize=True)
                 # Finalizers may mutate their argument; state and result are independent.
-                result = _copy(reducer.finalize(_clone_trusted(state)))
+                result = _copy(reducer.finalize(_clone_trusted(state)), normalize=True)
                 target_map[canon_key] = (key, state, result, sequence)
             if deltas_only:
                 results[name] = target_map
@@ -183,7 +189,7 @@ def reduce_view_group(
     if canon_key is None:
         canon_key, orig_key = db._canonical_key(orig_key)
     elif not _trusted:
-        orig_key = _copy(orig_key)
+        orig_key = _copy(orig_key, normalize=True)
     state_map = entry.states
     reducer = view.reducer
     is_stateless_native = bool(type(reducer).__dict__.get("_stateless_native_reducer", False))
@@ -194,15 +200,14 @@ def reduce_view_group(
         existing = state_map.get(canon_key)
         if existing is not None:
             current = existing[1] if is_stateless_native else _clone_trusted(existing[1])
-            new_state = reducer.add(current, copied_vals)
         else:
-            initial = reducer.identity()
-            if not is_stateless_native:
-                initial = _copy(initial)
-            new_state = reducer.add(initial, copied_vals)
+            current = _copy(reducer.identity(), normalize=True)
+        new_state = reducer.add(current, copied_vals)
     finally:
         db._callback_evaluating = evaluating
-    stored_state = new_state if is_stateless_native else _copy(new_state)
+    # A native reducer can return integral doubles. Persisted projection
+    # payloads use integer variants for these values, including nested ones.
+    stored_state = _copy(new_state, normalize=True)
     state_map[canon_key] = (orig_key, stored_state, _MISSING, sequence)
     entry.dirty = True
     if entry.dirty_keys is None:
@@ -217,7 +222,7 @@ def finalize_view_group(db: Any, view_name: str, canon_key: str):
         evaluating = db._callback_evaluating
         db._callback_evaluating = True
         try:
-            fin = _copy(entry.view.reducer.finalize(_clone_trusted(state)))
+            fin = _copy(entry.view.reducer.finalize(_clone_trusted(state)), normalize=True)
         finally:
             db._callback_evaluating = evaluating
         entry.states[canon_key] = (orig_key, state, fin, seq)
@@ -292,7 +297,8 @@ def restore_callback_groups(db: Any, checkpoint: dict[str, Any], *, _trusted: bo
         for (canon_key, key), item in zip(canonicalized, raw_groups, strict=True):
             if canon_key in states:
                 raise DatabaseError("Callback checkpoint repeats a group key")
-            states[canon_key] = (key, _copy(item["state"]), _copy(item["result"]), item["sequence"])
+            states[canon_key] = (key, _copy(item["state"], normalize=True),
+                                 _copy(item["result"], normalize=True), item["sequence"])
     return states
 
 

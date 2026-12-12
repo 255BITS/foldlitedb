@@ -1,6 +1,30 @@
 use super::*;
 use crate::Engine as Database;
 
+#[test]
+fn guest_integers_use_the_original_decimal_even_beyond_native_integer_ranges() {
+    let valid = br#"{"ok":[18446744073709551616,18446744073709552000,
+        -9223372036854777856,-9223372036854778000,
+        340282366920938463463374607431768211456,
+        "quoted \"18446744073709551617\" and \\",
+        18446744073709551617.0,1.18446744073709551617e+20,18446744073709551617e-5]}"#;
+    validate_guest_integers(valid).unwrap();
+    serde_json::from_slice::<Value>(valid).unwrap();
+    let max = format!("{:.0}", f64::MAX);
+    validate_guest_integers(max.as_bytes()).unwrap();
+    assert!(validate_guest_integers(&vec![b'9'; BUFFER_SIZE]).is_err());
+    for token in [
+        "9007199254740993",
+        "-9223372036854775809",
+        "18446744073709551617",
+        "340282366920938463463374607431768211457",
+    ] {
+        let raw = format!(r#"{{"ok":{{"groups":[{{"state":"\"{token}\"","result":{token}}}]}}}}"#);
+        let error = validate_guest_integers(raw.as_bytes()).unwrap_err();
+        assert!(error.contains(token) && error.contains("not exactly representable"));
+    }
+}
+
 // A tiny import-free ABI-v1 fixture with independently selectable operation
 // responses. It intentionally has no SDK, so host protocol validation is tested.
 fn fixture(

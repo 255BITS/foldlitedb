@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from foldlitedb import Database, DatabaseError, Document, View, portable_assets
+from foldlitedb import Database, DatabaseError, Document, OrderedFold, View, portable_assets
 
 
 def results(database, **options):
@@ -204,3 +204,44 @@ def test_close_releases_engine_and_rejects_operations():
     database.close()
     with pytest.raises(DatabaseError, match="closed"):
         database.query()
+
+
+class _CustomEncoding(str):
+    def encode(self, *args, **kwargs):
+        return b"ok"
+
+
+@pytest.mark.parametrize("options", [
+    {"reset": "false"}, {"reset": 1}, {"reset": 0}, {"reset": None},
+    {"reset": True, "generation": ""}, {"reset": True, "generation": True},
+    {"reset": True, "generation": "λ" * 2049},
+    {"reset": True, "generation": _CustomEncoding("\ud800")},
+])
+def test_invalid_open_arguments_leave_log_and_sidecars_untouched(tmp_path, options):
+    path = tmp_path / "important.fold"
+    with Database(path) as db:
+        db.add({"metric": "m", "value": 4}, id="important")
+    original = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(DatabaseError, match="reset|generation"):
+        Database(path, **options)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == original
+    with Database(path) as db:
+        assert db.get("important").payload["value"] == 4
+
+
+def test_reset_registers_the_callback_descriptor_checked_before_open(tmp_path):
+    class Fold(OrderedFold):
+        reads = 0
+
+        @property
+        def descriptor(self):
+            self.reads += 1
+            assert self.reads == 1
+            return super().descriptor
+
+    fold = Fold(0, lambda state, value: state + value, version="1")
+    view = View("sum", map=lambda doc: [("k", doc.payload)], reducer=fold)
+    with Database(tmp_path / "reset.fold", view, reset=True) as db:
+        db.add(2)
+        assert results(db) == {"k": 2}
+    assert fold.reads == 1
