@@ -36,7 +36,7 @@ with Database("callbacks.fold", totals) as callback_db:
     callback_db.rebuild()
     assert callback_db.query("totals").rows[0].result == 5</code></pre>
 <p>Callback cache coverage and descriptors live in the disposable native checkpoint. Reopen restores matching groups and replays any uncached original batches. Missing caches and changed descriptors reconstruct from retained documents; <code>rebuild()</code> also recomputes registered callback views. Callback code and captured reference changes require a new view/reducer version or changed <code>references</code>. Retain the Python computation and its inputs when preserving reproducibility.</p>
-<p>Passing a callback view to <code>Database</code> makes it the primary <code>query()</code>/<code>rows()</code> view. Additional callbacks registered with <code>register</code> are queried by name. Snapshot pages use descriptor-bound cursors; historical pages reconstruct from the accepted batches and can cost a replay. Primary callback views explicitly reject <code>changes()</code> and <code>preview()</code>; use a fresh query snapshot or call the mapper directly on a resolved document. Portable Wasm views retain their change feeds and preview operations.</p>
+<p>Passing a callback view to <code>Database</code> makes it the primary <code>query()</code>/<code>rows()</code> view. Additional callbacks registered with <code>register</code> are queried by name. Snapshot pages use descriptor-bound cursors; historical pages reconstruct from the accepted batches and can cost a replay. Primary callback views explicitly reject <code>changes()</code>, <code>filtered_changes()</code> and <code>preview()</code>; use a fresh query snapshot or call the mapper directly on a resolved document. Portable Wasm views retain their change feeds and preview operations.</p>
 <p><code>foldlitedb.projection.materialize_jsonl_view</code> is an external-source accelerator: the external stream remains authoritative. It commits its consumed cursor and derived state together, binding both to the source generation and view/reducer/reference descriptor. Start with a fresh dedicated path. Only a marked projection can be refreshed in place. An ordinary database, mixed log or unmarked cache from before 0.6.0 is rejected. A descriptor or generation change rereads the external source. Historical external projection snapshots are unavailable; obtain a fresh snapshot. This helper does not retain the external document history in its compact cache.</p>
 
 <h2 id="document">Document: a named source observation</h2>
@@ -135,7 +135,7 @@ db.query(view_name=&lt;omitted&gt;, *, view=None, key=&lt;omitted&gt;, start_key
          end_key=&lt;omitted&gt;, prefix=&lt;omitted&gt;, inclusive_start=True,
          inclusive_end=True, limit=100, cursor=None, after=None) → Snapshot
 db.changes(*, since, limit=100) → ChangePage</code></pre>
-<p>A snapshot must end at a committed batch boundary. A partial change cursor is valid for resuming <code>changes()</code> only.</p>
+<p>A snapshot must end at a committed batch boundary. A partial change cursor can resume a feed but cannot identify a snapshot.</p>
 <p><code>rows</code> lazily follows snapshot pages, pinning the committed prefix on first iteration. <code>limit</code> is a page size from 1 through 1024, not a total row limit. Omit <code>view_name</code>/<code>view</code> for the primary view or pass a registered callback view name; supply any JSON <code>key</code>, including null, via the <code>key=</code> keyword argument for exact filtering. No operation lock spans a yield into application code.</p>
 <p>A <code>Row</code> has <code>key</code>, reducer <code>state</code>, finalized <code>result</code>, and committed <code>sequence</code>. A <code>Snapshot</code> has <code>rows</code>, <code>cursor</code>, <code>after</code>, and <code>complete</code>. Continue with both returned cursor and after token, preserving every selector and inclusive flag. Page size may change. Changed selectors, another snapshot, and legacy query tokens fail explicitly. New ingestion does not change the pinned snapshot.</p>
 <pre data-run="python"><code>with Database(":memory:") as db:
@@ -186,6 +186,30 @@ with Database(":memory:", sales) as db:
 <p>Range queries select existing per-key state and results; they do not re-reduce the selected keys, return raw map emissions, or implement CouchDB <code>group_level</code>. Include the dimensions you need in emitted keys. The native host seeks a derived ordered index; browser and callback hosts sort their in-memory groups. The document log and ingestion sequence order are unchanged.</p>
 <p><code>changes</code> returns committed group postimages after a snapshot or change cursor. <code>since=0</code> reads retained history from the start. A page has <code>rows</code>, continuation <code>cursor</code>, and <code>complete</code>; continue with that cursor. Repeated changes to a key in one batch coalesce. A page can split group updates from one batch. Zero-emission documents still advance progress.</p>
 <p>Cursors bind to the database generation and exact module. Checkpointed reopen can reuse them; rebuild, cache reconstruction, or module replacement expires them. A new database or browser worker cannot reuse another's cursor. There is no history compaction API.</p>
+
+<h3 id="filtered-changes">Following selected keys (unreleased)</h3>
+<pre class="signature"><code>db.filtered_changes(*, since, key=&lt;omitted&gt;, start_key=&lt;omitted&gt;, end_key=&lt;omitted&gt;,
+                    prefix=&lt;omitted&gt;, inclusive_start=True, inclusive_end=True,
+                    limit=100, scan_limit=1024) → FilteredChangePage</code></pre>
+<p><code>changes()</code> always reads all keys. A query cursor supplies only a starting position. For a portable Wasm view, pass exactly one <a href="#ranges">query selector</a> to <code>filtered_changes()</code> to follow matching group updates in sequence order. Start at <code>0</code>, a snapshot cursor or an ordinary change cursor. Reuse every returned cursor only with this method and the same selector and inclusive flags. Either limit can change.</p>
+<p>Both limits accept integers from 1 to 1024. <code>limit</code> bounds returned rows and <code>scan_limit</code> bounds versions examined. <code>scanned</code> counts those versions. Exact keys seek directly into their own history. Ranges and prefixes check versions from all keys, so an empty page can have <code>complete=False</code>. Always advance the cursor. When complete, save it for the next poll.</p>
+<pre data-run="python"><code>with Database(":memory:") as db:
+    selector = {"prefix": "room/2/"}
+    cursor = db.query(**selector).cursor
+    db.add_many([
+        {"metric": "room/1/temp", "value": 18},
+        {"metric": "room/2/temp", "value": 21},
+    ])
+    updates = []
+    while True:
+        page = db.filtered_changes(since=cursor, scan_limit=1, **selector)
+        updates.extend(page.rows)
+        cursor = page.cursor
+        if page.complete:
+            break
+    assert [row.key for row in updates] == ["room/2/temp"]</code></pre>
+<p>After cursor expiry or a scope change, replace the local results with a fresh snapshot of the authorized keys. Resume from its cursor and pass the same selector. Enforce permissions in the application before reading. Raw database access lets a caller choose any selector. Cursors, sequence numbers and scan counts can reveal activity outside a selection.</p>
+<p>Rust callers use <code>{"op":"filtered_changes","since":0,"prefix":"room/2/","scan_limit":128}</code>. Raw <code>changes</code> now rejects unsupported fields. Older engines may silently ignore them, so always use the new operation for selected keys.</p>
 
 <h3 id="change-consumer">A persistent changes consumer that recovers</h3>
 <p>Save a consumer's cursor together with the application state it describes. Change rows contain whole resulting group states, so replace each key's result. If the cursor expires, collect a fresh stable snapshot and <strong>replace the entire application state</strong>. Replaying from <code>since=0</code> onto existing totals would double count.</p>
@@ -265,7 +289,7 @@ db.close()</code></pre>
 <p>Opening an already-owned log fails. Complete log corruption fails rather than skipping records; only an incomplete final frame is recoverable as an interrupted append. A cache failure can be repaired by reconstruction. If an I/O error makes an append's acknowledgement uncertain, the writer is poisoned: later appends and checkpoints fail, reads still serve the last acknowledged state, and <code>stats()["log"]["writer_poisoned"]</code> is <code>true</code>. Close (which reports the failed checkpoint but releases the log), reopen, and retry using explicit resolved identities; an append that did reach the log becomes an identical replay. Keep backups of source data.</p>
 
 <h2 id="rust">Embedding the Rust engine</h2>
-<p>Rust applications can depend on the <code>foldlitedb-portable-engine</code> crate directly. <code>Engine::open(path, module_bytes)</code> opens a log or <code>":memory:"</code>, and <code>Engine::execute</code> takes the same JSON requests as the Python binding (<code>ingest</code>, <code>query</code>, <code>changes</code>, <code>documents</code>, <code>get</code>, <code>stats</code>, <code>checkpoint</code>, <code>rebuild</code>, <code>close</code>). The crate root exports its limits so callers can split work before submitting it:</p>
+<p>Rust applications can depend on the <code>foldlitedb-portable-engine</code> crate directly. <code>Engine::open(path, module_bytes)</code> opens a log or <code>":memory:"</code>, and <code>Engine::execute</code> takes the same JSON requests as the Python binding (<code>ingest</code>, <code>query</code>, <code>changes</code>, <code>filtered_changes</code>, <code>documents</code>, <code>get</code>, <code>stats</code>, <code>checkpoint</code>, <code>rebuild</code>, <code>close</code>). The crate root exports its limits so callers can split work before submitting it:</p>
 <table><thead><tr><th>Constant</th><th>Value</th><th>Bounds</th></tr></thead><tbody>
 <tr><td><code>ABI_BUFFER_BYTES</code></td><td>262,144</td><td>Each Wasm request and, separately, each response, including envelopes. A batch's one <code>map</code> request holds all newly inserted payloads; a per-group <code>add</code> request holds the previous state and that group's new values.</td></tr>
 <tr><td><code>MAX_BATCH_DOCUMENTS</code></td><td>1024</td><td>Documents in one atomic ingestion batch.</td></tr>

@@ -7,6 +7,14 @@ the 0.2.0 release also includes a receipt for its tested distributions.
 
 ## Unreleased
 
+- Add `filtered_changes` for portable views in Rust and Python, and
+  `filteredChanges` in the browser. Select one key, a range or a prefix.
+  Exact reads seek per-key history. Range and prefix reads bound scanned
+  versions and advance across nonmatches, even on empty pages.
+- Raw `changes` requests now reject unknown options, including key selectors
+  that earlier versions silently ignored. Existing unfiltered requests,
+  snapshot cursors, logs, checkpoints and view modules remain compatible.
+
 ## [0.6.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.6.0) — 2026-12-12
 
 ### Upgrading

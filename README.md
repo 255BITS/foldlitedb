@@ -128,6 +128,18 @@ per-key results; they do not combine a selected range into a new reduction.
 Continue explicit pages with the same selector and both returned `cursor` and
 `after`; page size may change. See the [range query reference](docs/api.html#ranges).
 
+## Following selected keys (unreleased)
+
+`changes()` reads every key, even when its starting cursor came from a
+filtered snapshot. For portable Wasm views, use
+[`filtered_changes(since=cursor, prefix="temperature.")`](docs/api.html#filtered-changes)
+to keep following that prefix. Exact keys and ranges work too. Save the
+returned cursor even on empty pages and continue until `complete` is true.
+The browser equivalent is `db.filteredChanges(cursor, {prefix: "temperature."})`.
+
+Servers should authorize the requested keys before opening a feed. Keep raw
+database access private, since callers with direct access can request all keys.
+
 ## A log you keep; a cache you can discard
 
 For a persistent database, `metrics.fold` contains the immutable document log.
