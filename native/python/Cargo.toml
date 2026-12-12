@@ -15,4 +15,4 @@ crate-type = ["cdylib"]
 [dependencies]
 foldlitedb-portable-engine = { path = "../engine" }
 pyo3 = { version = "=0.27.2", features = ["extension-module", "abi3-py311"] }
-serde_json = { version = "=1.0.145", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
