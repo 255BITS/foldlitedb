@@ -254,7 +254,7 @@ there is no compaction or reader-retention policy yet.
 `PortableView` are exact aliases. The package has one native storage and
 acceptance/commit path. `native/python` provides PyO3 bindings, and maturin builds the
 extension into wheels. Source builds need Python 3.11+, Rust/Cargo 1.90+, and a C
-toolchain. Bundled modules need no Node; authoring uses Node.js matching `^22.23.4 || ^24.22.1 || >=26.12.1`.
+toolchain. Bundled modules need no Node; authoring uses Node.js matching `^22.24.0 || ^24.24.0 || >=26.15.0`.
 
 The browser worker runs the same module bytes, with JavaScript owning grouping
 and in-memory storage. It does not run the Rust log engine and has no persistent

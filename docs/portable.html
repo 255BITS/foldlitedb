@@ -33,7 +33,7 @@ with Database("metrics.fold", view) as db:
 <p><strong>Catalogue</strong> accepts <code>{category:string,id:string,title:string,deleted?:boolean}</code>. Each category folds item IDs to their latest titles. An event with <code>{category,id,deleted:true}</code> removes that item. Finalization returns <code>{count,items:{id:title}}</code>. Event order matters, so this view does not support merge. Malformed documents emit nothing; item IDs are limited to 65,535 UTF-16 code units.</p>
 
 <h2 id="authoring">Author a complete view</h2>
-<p>Use a Node.js runtime matching <code>^22.23.4 || ^24.22.1 || >=26.12.1</code> and install the pinned SDK dependencies from the repository root:</p>
+<p>Use a Node.js runtime matching <code>^22.24.0 || ^24.24.0 || >=26.15.0</code> and install the pinned SDK dependencies from the repository root:</p>
 
 <pre><code>npm ci --prefix views</code></pre>
 
