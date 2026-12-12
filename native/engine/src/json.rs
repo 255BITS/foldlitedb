@@ -298,13 +298,17 @@ pub(crate) fn safe_integer(value: &Value, field: &str) -> Result<u64> {
 }
 
 pub(crate) fn page_limit(request: &Value) -> Result<usize> {
-    match request.get("limit") {
-        None => Ok(100),
+    bounded_limit(request, "limit", 100)
+}
+
+pub(crate) fn bounded_limit(request: &Value, field: &str, default: usize) -> Result<usize> {
+    match request.get(field) {
+        None => Ok(default),
         Some(value) => value
             .as_u64()
             .filter(|n| *n > 0 && *n <= MAX_PAGE as u64)
             .map(|n| n as usize)
-            .ok_or_else(|| "limit must be between 1 and 1024".into()),
+            .ok_or_else(|| format!("{field} must be between 1 and {MAX_PAGE}")),
     }
 }
 

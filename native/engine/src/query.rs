@@ -147,6 +147,14 @@ impl Selector {
         })
     }
 
+    pub(crate) fn exact_key(&self) -> Option<&QueryKey> {
+        self.key.as_ref()
+    }
+
+    pub(crate) fn canonical(&self) -> &str {
+        &self.canonical
+    }
+
     pub(crate) fn matches(&self, key: &QueryKey) -> bool {
         if let Some(exact) = &self.key {
             return exact == key;
