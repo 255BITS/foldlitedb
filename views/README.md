@@ -5,7 +5,7 @@ runs in the Rust host and a browser worker. The Rust host owns an immutable docu
 browser host owns in-memory documents and groups. Both own batching, identity,
 checkpoints, and replay. Modules receive explicit inputs and return JSON outputs.
 
-Build with a Node.js version matching `^22.23.4 || ^24.22.1 || >=26.12.1`.
+Build with a Node.js version matching `^22.24.0 || ^24.24.0 || >=26.15.0`.
 
 ```sh
 npm ci --prefix views

@@ -7,6 +7,12 @@ the 0.2.0 release also includes a receipt for its tested distributions.
 
 ## Unreleased
 
+- Update the native storage engine, Python extension and bundled WebAssembly
+  reducer to serde_json 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659. Rebuild the reducer with the existing Rust 1.90.0 toolchain.
+- Raise the Node.js versions used for authoring and testing portable views
+  to 22.24.0, 24.24.0 and 26.15.0.
+
 ## [0.6.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.6.0) — 2026-12-12
 
 ### Upgrading
