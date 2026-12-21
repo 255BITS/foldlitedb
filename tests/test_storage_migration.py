@@ -1,6 +1,8 @@
 """Public API compatibility with an actual log produced by the 0.1.4 wheel."""
+import base64
 import json
 from pathlib import Path
+import zlib
 
 import pytest
 
@@ -40,3 +42,19 @@ def test_released_v1_log_is_readable_and_migrates_without_changing_source(tmp_pa
         Database.migrate(source, destination)
     assert destination.read_bytes() == destination_bytes
     assert source.read_bytes() == original
+
+
+def test_batch_admitted_at_the_request_limit_by_060_replays_without_its_cache(tmp_path):
+    """A longer number spelling must not push an acknowledged batch over a limit."""
+    fixture = json.loads((Path(__file__).with_name("fixtures") / "near_limit_log_060.json").read_text())
+    log = zlib.decompress(base64.b64decode(fixture["zlib_base64"]))
+    path = tmp_path / "released.fold"
+    path.write_bytes(log)
+    for _ in range(2):  # Cold open, then a rebuild with the checkpoint present.
+        with Database(path) as database:
+            assert [(row.key, row.result["sum"]) for row in database.rows()] == [("m", 1e22)]
+            assert len(database.get("large", source="s").payload["pad"]) == fixture["pad"]
+            database.rebuild()
+    assert path.read_bytes() == log
+    Database.migrate(path, tmp_path / "copy.fold")
+    assert (tmp_path / "copy.fold").stat().st_size == len(log)

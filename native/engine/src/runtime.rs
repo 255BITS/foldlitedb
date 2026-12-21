@@ -1,5 +1,6 @@
 //! Import-free ABI-v1 Wasm execution with bounded memory, input, output and fuel.
 use crate::{
+    json::write_wire_json,
     wasm::{compile_module, new_store},
     MAX_JSON_DEPTH,
 };
@@ -115,7 +116,8 @@ impl Runtime {
     }
 
     fn call_inner<T: Serialize>(&self, op: &str, request: &T) -> Result<Value, CallError> {
-        let input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+        let mut input = Vec::with_capacity(128);
+        write_wire_json(&mut input, request).map_err(|e| e.to_string())?;
         if input.len() > BUFFER_SIZE {
             return Err(CallError::Capacity(format!(
                 "Wasm {op} request is {} bytes, which exceeds the {BUFFER_SIZE}-byte ABI limit \
