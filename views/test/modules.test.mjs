@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const assets = new URL('../../src/foldlitedb/portable_assets/', import.meta.url);
 const encoder = new TextEncoder();
@@ -378,4 +383,16 @@ test('parser strict syntax, escapes, and number fast-path boundaries', async () 
   for (const token of ['1e400', '-1e400', '1.8e308', '-1.8e308']) {
     assert.match(raw(encoder.encode(`{"op":"map","documents":[{"metric":"n","value":${token}}]}`)).error, /finite/, token);
   }
+});
+
+test('the committed trace view fixture matches its source', async () => {
+  const output = await mkdtemp(join(tmpdir(), 'foldlite-trace-'));
+  try {
+    const script = fileURLToPath(new URL('../scripts/build-view.mjs', import.meta.url));
+    await promisify(execFile)(process.execPath, [script, 'test/fixtures/trace_view.ts', '--out-dir', output]);
+    for (const name of ['trace_view.wasm', 'trace_view.json']) {
+      const committed = await readFile(new URL(`../../tests/fixtures/${name}`, import.meta.url));
+      assert.ok(committed.equals(await readFile(join(output, name))), `${name} is stale; rebuild it`);
+    }
+  } finally { await rm(output, { recursive: true, force: true }); }
 });

@@ -283,6 +283,9 @@ python scripts/check_docs.py --execute --browser
 python -m http.server 8000 --directory _site
 ```
 
+Set `FOLD_FUZZ=long` to run the long profiles of the differential and grouped
+reduction tests.
+
 The docs checker executes annotated Python examples in fresh temporary
 directories and checks links, search, and desktop/mobile rendering in Chromium.
 Open `http://localhost:8000` for the built docs and playground. An authorized
