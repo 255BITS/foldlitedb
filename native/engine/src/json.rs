@@ -1,7 +1,7 @@
 //! Portable JSON validation, numeric normalization, and canonical encoding.
 use crate::{Result, MAX_JSON_DEPTH, MAX_PAGE, MAX_SAFE_SEQUENCE};
 use serde_json::{Map, Number, Value};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, io};
 
 pub(crate) fn validate_json(value: &Value, depth: usize) -> Result<()> {
     if depth > MAX_JSON_DEPTH {
@@ -24,6 +24,43 @@ pub(crate) fn validate_json(value: &Value, depth: usize) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// Encodes engine-owned JSON whose byte length is limited or replayed.
+///
+/// A batch accepted by one release must fit the same frame and ABI limits in
+/// every later one, so number spelling is part of the storage contract even
+/// though either spelling parses to the same double. Released logs were
+/// admitted with `1e22`; `serde_json` 1.0.157 began writing `1e+22`.
+pub(crate) fn write_wire_json<W: io::Write, T: serde::Serialize + ?Sized>(
+    writer: W,
+    value: &T,
+) -> serde_json::Result<()> {
+    struct WireFormatter;
+    impl serde_json::ser::Formatter for WireFormatter {
+        fn write_f64<W: io::Write + ?Sized>(
+            &mut self,
+            writer: &mut W,
+            value: f64,
+        ) -> io::Result<()> {
+            let mut buffer = [0u8; 40];
+            let mut unused = &mut buffer[..];
+            serde_json::ser::CompactFormatter.write_f64(&mut unused, value)?;
+            let length = 40 - unused.len();
+            let text = &buffer[..length];
+            match text.iter().position(|&byte| byte == b'+') {
+                Some(at) => {
+                    writer.write_all(&text[..at])?;
+                    writer.write_all(&text[at + 1..])
+                }
+                None => writer.write_all(text),
+            }
+        }
+    }
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        writer,
+        WireFormatter,
+    ))
 }
 
 /// The Python host's rule, `int(float(n)) == n`: an integer is accepted only
@@ -334,6 +371,29 @@ pub(crate) fn parse_after(request: &Value, cursor: &str) -> Result<Option<Value>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wire_numbers_keep_their_released_spelling() {
+        // Literal outputs of the 0.6.0 engine, whose limits admitted real logs.
+        for (value, expected) in [
+            (1e16, "1e16"),
+            (1e22, "1e22"),
+            (-1.5e300, "-1.5e300"),
+            (f64::MAX, "1.7976931348623157e308"),
+            (1e-7, "1e-7"),
+            (5e-324, "5e-324"),
+            (0.1, "0.1"),
+            (1.0, "1.0"),
+            (-0.0, "-0.0"),
+        ] {
+            let mut output = Vec::new();
+            write_wire_json(&mut output, &json!({"1e+5": [value]})).unwrap();
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                format!("{{\"1e+5\":[{expected}]}}")
+            );
+        }
+    }
 
     #[test]
     fn direct_string_escaping_matches_serde_json_byte_for_byte() {

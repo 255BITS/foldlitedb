@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.hypothesis/
 .venv/
 build/
 .build/
@@ -18,6 +19,7 @@ _site/
 *.db-wal
 *.fold
 *.fold.cache
+*.fold.cache*.tmp
 *.fold.lock
 TODO.md
 videos/

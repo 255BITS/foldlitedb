@@ -860,3 +860,58 @@ fn lazy_canonical_replay_accepts_equivalent_numbers_and_rejects_conflicts() {
     }
     assert_eq!(execute(&mut engine, json!({"op":"stats"}))["documents"], 1);
 }
+
+/// Equal as JSON doubles: `1` and `1.0` are the same number, `true` is not.
+fn same_json(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => left.as_f64() == right.as_f64(),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_json(l, r))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .all(|(name, l)| right.get(name).is_some_and(|r| same_json(l, r)))
+        }
+        _ => left == right,
+    }
+}
+
+#[test]
+fn shared_host_conformance_histories_match_the_independent_oracle() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/portable_conformance.json"
+    ))
+    .unwrap();
+    let trace = include_bytes!("../../../tests/fixtures/trace_view.wasm");
+    for history in fixture["histories"].as_array().unwrap() {
+        assert_eq!(history["module"], "trace");
+        let mut engine = Engine::open(":memory:", trace).unwrap();
+        for step in history["steps"].as_array().unwrap() {
+            let label = format!("{}: {}", history["name"], step["request"]);
+            let reply = engine.execute(step["request"].clone());
+            if let Some(message) = step["message"].as_str() {
+                let error = reply.err().unwrap_or_else(|| panic!("accepted {label}"));
+                assert!(error.contains(message), "{error}: {label}");
+                continue;
+            }
+            let reply = reply.unwrap_or_else(|error| panic!("{error}: {label}"));
+            if let Some(expected) = step["reply"].as_object() {
+                for (name, value) in expected {
+                    assert_eq!(&reply[name], value, "{label}");
+                }
+            } else {
+                let rows = reply["rows"].as_array().unwrap();
+                let actual: Vec<_> = rows
+                    .iter()
+                    .map(|row| json!([row["key"], row["state"]]))
+                    .collect();
+                assert!(
+                    same_json(&json!(actual), &step["rows"]),
+                    "{label}\n{actual:?}"
+                );
+            }
+        }
+    }
+}

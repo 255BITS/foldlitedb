@@ -19,6 +19,20 @@ the 0.2.0 release also includes a receipt for its tested distributions.
   RUSTSEC-2026-0659. Rebuild the reducer with the existing Rust 1.90.0 toolchain.
 - Raise the Node.js versions used for authoring and testing portable views
   to 22.24.0, 24.24.0 and 26.15.0.
+- Fix `reset=True`, and an external projection's source or view change, leaving a
+  log that could not be opened if the process was killed partway through.
+- Fix a killed `migrate` leaving a destination that opened normally but was
+  missing batches. The destination now appears only when complete.
+- Reclaim the temporary file left by a killed checkpoint. Files named
+  `<log>.cache.<uuid>.tmp` left by earlier versions can be deleted while the
+  database is closed.
+- Fix an external projection failing permanently after 64 consecutive deltas
+  once all its groups together exceeded the 8 MiB log frame.
+- Keep the 0.6.0 spelling of numbers in log frames and view requests. serde_json
+  1.0.157 writes `1e+22` for `1e22`, which could push a batch accepted by an
+  earlier version over the 256 KiB request limit during replay.
+- Add model-based, crash-injection and native/browser differential tests. The
+  `test` and `dev` extras now include Hypothesis.
 
 ## [0.6.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.6.0) — 2026-12-12
 
