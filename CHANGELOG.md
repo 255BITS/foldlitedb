@@ -23,6 +23,10 @@ the 0.2.0 release also includes a receipt for its tested distributions.
   log that could not be opened if the process was killed partway through.
 - Fix a killed `migrate` leaving a destination that opened normally but was
   missing batches. The destination now appears only when complete.
+- Opening an emptied log whose `.lock` file shows it was initialized now raises
+  `DatabaseError` instead of silently starting a new database. Restore the log
+  from a backup, or pass `reset=True` to start over. Missing logs, and empty
+  files without a completed lock, still open as new databases.
 - Reclaim the temporary file left by a killed checkpoint. Files named
   `<log>.cache.<uuid>.tmp` left by earlier versions can be deleted while the
   database is closed.

@@ -227,6 +227,13 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
+/// Synced before the log changes, because an empty log beside a complete marker
+/// is reported as data loss.
+fn clear_lock_marker(lock: &mut File) -> Result<()> {
+    lock.set_len(0).map_err(error)?;
+    lock.sync_all().map_err(error)
+}
+
 fn write_lock_marker(lock: &mut File, path: &Path) -> Result<()> {
     lock.seek(SeekFrom::Start(0)).map_err(error)?;
     if take_failure("lock-marker-short-write") {
@@ -252,7 +259,7 @@ fn write_new_header(
     path: &Path,
 ) -> Result<(String, [u8; 32])> {
     if let Some(lock) = lock {
-        lock.set_len(0).map_err(error)?;
+        clear_lock_marker(lock)?;
     }
     file.set_len(0).map_err(error)?;
     io_boundary("new-log-truncated")?;
@@ -398,48 +405,51 @@ impl Storage {
             }
             Ok(lock_bytes.len())
         };
-        let (mut lock, lock_bytes_len, writable_lock, deferred_lock_err) = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-        {
-            Ok(mut handle) => {
-                handle.try_lock().map_err(|e| {
-                    format!("Native storage is already open or cannot be locked: {e}")
-                })?;
-                let len = validate_lock_marker(&mut handle)?;
-                (Some(handle), len, true, None)
-            }
-            Err(lock_err)
-                if !reset
-                    && !create_new
-                    && matches!(
-                        lock_err.kind(),
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) =>
+        let (mut lock, mut lock_bytes_len, writable_lock, deferred_lock_err) =
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
             {
-                match File::open(&lock_path) {
-                    Ok(mut handle) => {
-                        handle
-                            .try_lock()
-                            .or_else(|_| handle.try_lock_shared())
-                            .map_err(|e| {
-                                format!("Native storage is already open or cannot be locked: {e}")
-                            })?;
-                        let len = validate_lock_marker(&mut handle)?;
-                        (Some(handle), len, false, Some(error(lock_err)))
-                    }
-                    Err(open_err) if open_err.kind() == std::io::ErrorKind::NotFound => {
-                        (None, LOCK_MAGIC.len(), false, Some(error(lock_err)))
-                    }
-                    Err(_) => return Err(error(lock_err)),
+                Ok(mut handle) => {
+                    handle.try_lock().map_err(|e| {
+                        format!("Native storage is already open or cannot be locked: {e}")
+                    })?;
+                    let len = validate_lock_marker(&mut handle)?;
+                    (Some(handle), len, true, None)
                 }
-            }
-            Err(lock_err) => return Err(error(lock_err)),
-        };
+                Err(lock_err)
+                    if !reset
+                        && !create_new
+                        && matches!(
+                            lock_err.kind(),
+                            std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                {
+                    match File::open(&lock_path) {
+                        Ok(mut handle) => {
+                            handle
+                                .try_lock()
+                                .or_else(|_| handle.try_lock_shared())
+                                .map_err(|e| {
+                                    format!(
+                                        "Native storage is already open or cannot be locked: {e}"
+                                    )
+                                })?;
+                            let len = validate_lock_marker(&mut handle)?;
+                            (Some(handle), len, false, Some(error(lock_err)))
+                        }
+                        Err(open_err) if open_err.kind() == std::io::ErrorKind::NotFound => {
+                            (None, LOCK_MAGIC.len(), false, Some(error(lock_err)))
+                        }
+                        Err(_) => return Err(error(lock_err)),
+                    }
+                }
+                Err(lock_err) => return Err(error(lock_err)),
+            };
         // A legacy primary named `<other>.cache` must never be treated as a
         // disposable accelerator. Check even when that other primary is absent.
         validate_sidecar(&sibling(&path, ".cache"))?;
@@ -451,6 +461,13 @@ impl Storage {
             }
         }
         let data_path = staging.as_deref().unwrap_or(&path);
+        let log_existed = fs::symlink_metadata(data_path).is_ok();
+        if !log_existed && writable_lock && !migration_source && lock_bytes_len > 0 {
+            // The log was removed but its lock was kept. Clear the marker before
+            // creating the file, or a crash here would look like an emptied log.
+            clear_lock_marker(lock.as_mut().expect("writable lock handle"))?;
+            lock_bytes_len = 0;
+        }
         let mut options = OpenOptions::new();
         options.read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -495,6 +512,12 @@ impl Storage {
             }
             let mut marker_complete = lock_bytes_len == LOCK_MAGIC.len();
             let length = file.metadata().map_err(error)?.len();
+            if length == 0 && log_existed && lock_existed && marker_complete && !reset {
+                return Err("Native log is empty, but its lock file shows that it was \
+                            initialized. Restore the log from a backup, or reset the \
+                            database to start over"
+                    .into());
+            }
             // The marker is completed only after a durable header. A partial
             // header beside an existing incomplete marker is therefore an
             // interrupted initialization, which cannot have accepted a batch.

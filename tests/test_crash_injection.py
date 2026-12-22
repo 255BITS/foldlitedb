@@ -216,7 +216,15 @@ def seed_torn(path):
         log.write(b"BAT2")
 
 
+def seed_deleted(path):
+    """The log was removed on purpose, and its stable lock file was left behind."""
+    seed(path)
+    path.unlink()
+    Path(str(path) + ".cache").unlink()
+
+
 SCENARIOS = {
+    "recreate": (seed_deleted, do_create, check_batches(0)),
     "create": (lambda path: None, do_create, check_batches(0)),
     "append": (seed, do_append, check_batches(len(BASE))),
     "checkpoint": (seed, do_checkpoint, check_unchanged),
@@ -319,6 +327,36 @@ def test_truncated_header_of_an_initialized_log_is_never_mistaken_for_a_new_one(
         with pytest.raises(DatabaseError, match="incomplete header"):
             Database(path)
         assert path.read_bytes() == log[:size]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_emptied_log_beside_a_complete_lock_is_an_error(sample, tmp_path, cached):
+    """Lost data must not look like a new database; starting over stays possible."""
+    _, cache, _ = sample
+    path = tmp_path / "emptied.fold"
+    lock = Path(str(path) + ".lock")
+    path.write_bytes(b"")
+    lock.write_bytes(b"FOLDLOCK2")
+    if cached:
+        Path(str(path) + ".cache").write_bytes(cache)
+    for _ in range(2):  # The refusal must not itself destroy the evidence.
+        with pytest.raises(DatabaseError, match="log is empty.*backup"):
+            Database(path)
+        assert path.read_bytes() == b"" and lock.read_bytes() == b"FOLDLOCK2"
+    with Database(path, reset=True) as database:
+        database.ingest(BASE[0])
+    with Database(path) as database:
+        assert list(database.documents()) == BASE[0]
+
+
+@pytest.mark.parametrize("lock", [None, b"", b"FOLD"])
+def test_empty_log_without_a_complete_lock_is_a_new_database(tmp_path, lock):
+    path = tmp_path / "new.fold"
+    path.write_bytes(b"")
+    if lock is not None:
+        Path(str(path) + ".lock").write_bytes(lock)
+    with Database(path) as database:
+        assert list(database.documents()) == []
 
 
 @pytest.mark.parametrize("cached", [False, True])

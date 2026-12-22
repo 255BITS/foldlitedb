@@ -52,8 +52,8 @@ killed migration leaves no destination and can be repeated. The source format do
 Creation and reset clear the lock marker, empty the log, write and sync the new
 header, and then restore the marker. After a crash, an incomplete marker beside
 an empty or partial header identifies an interrupted initialization, which
-the next open restarts. A partial header beside a complete marker is reported as
-corruption.
+the next open restarts. An empty log or partial header beside a complete marker is
+reported as data loss; an explicit reset can start over. A missing log is created.
 
 An ingestion operation validates identities, source order, limits, mapping, and
 reduction before writing. The engine appends the complete frame and syncs it
