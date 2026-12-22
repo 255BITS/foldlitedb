@@ -289,6 +289,7 @@ class Machine(RuleBasedStateMachine):
         self.path = self.directory / "model.fold"
         self.accepted, self.snapshots, self.expired = [], [], []
         self.database = None
+        self.log = b""  # Bytes at the last close; the log may only ever grow.
         self.saved = False  # Does a valid checkpoint of this generation exist on disk?
         self.open()
 
@@ -301,7 +302,17 @@ class Machine(RuleBasedStateMachine):
     def teardown(self):
         if getattr(self, "database", None) is not None:
             self.database.close()
-            shutil.rmtree(self.directory)
+            try:
+                self.closed_log()
+            finally:
+                shutil.rmtree(self.directory)
+
+    def closed_log(self):
+        """Check the log while no handle is open: Windows locks forbid it earlier."""
+        log = self.path.read_bytes()
+        assert log.startswith(self.log), "previously closed log bytes changed"
+        self.log = log
+        return log
 
     # Reading helpers -----------------------------------------------------------
 
@@ -459,7 +470,7 @@ class Machine(RuleBasedStateMachine):
         else:
             self.database.close()
             self.saved = True
-        log = self.path.read_bytes()
+        log = self.closed_log()
         if how in ("cold", "truncated", "flipped"):
             raw = bytearray(cache.read_bytes())
             at = int(where * (len(raw) - 1))
@@ -471,7 +482,9 @@ class Machine(RuleBasedStateMachine):
                 raw[at] ^= 1
                 cache.write_bytes(raw)
         self.open()
-        assert self.path.read_bytes() == log
+        assert self.path.stat().st_size == len(log)
+        if os.name != "nt":  # Elsewhere check now; on Windows, at the next close.
+            assert self.path.read_bytes() == log
         if how in ("cold", "truncated", "flipped"):
             self.saved = False
         assert self.database.stats()["cache"]["status"] == "loaded" or not self.saved
