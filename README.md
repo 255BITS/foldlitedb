@@ -17,14 +17,14 @@ the [view authoring guide](docs/portable.html).
 
 Read the [changelog](CHANGELOG.md) for the consolidated release history and the
 [upgrade guide](https://255bits.github.io/foldlitedb/upgrading.html) before moving
-an existing database to 0.6.0.
+an existing database to 0.7.0.
 
 ## Install
 
-Use Python 3.11+ to install the 0.6.0 release:
+Use Python 3.11+ to install the 0.7.0 release:
 
 ```sh
-python -m pip install foldlitedb==0.6.0
+python -m pip install foldlitedb==0.7.0
 ```
 
 Native wheels are provided for Linux x86-64 and ARM64, macOS Intel and Apple
@@ -51,7 +51,7 @@ a wheel, run `python -m pip wheel . --no-deps --wheel-dir dist`. Install that
 wheel on a matching platform with `python -m pip install /path/to/the-built.whl`;
 installing a built wheel needs neither Rust nor Node. See the
 [release guide](docs/releasing.html) for PyPI Trusted Publisher setup and the
-0.6.0 publication workflow.
+0.7.0 publication workflow.
 
 ## Append documents, read a live view
 
@@ -128,6 +128,18 @@ per-key results; they do not combine a selected range into a new reduction.
 Continue explicit pages with the same selector and both returned `cursor` and
 `after`; page size may change. See the [range query reference](docs/api.html#ranges).
 
+## Following selected keys (unreleased)
+
+`changes()` reads every key, even when its starting cursor came from a
+filtered snapshot. For portable Wasm views, use
+[`filtered_changes(since=cursor, prefix="temperature.")`](docs/api.html#filtered-changes)
+to keep following that prefix. Exact keys and ranges work too. Save the
+returned cursor even on empty pages and continue until `complete` is true.
+The browser equivalent is `db.filteredChanges(cursor, {prefix: "temperature."})`.
+
+Servers should authorize the requested keys before opening a feed. Keep raw
+database access private, since callers with direct access can request all keys.
+
 ## A log you keep; a cache you can discard
 
 For a persistent database, `metrics.fold` contains the immutable document log.
@@ -148,7 +160,7 @@ reproduce its previous results. Close the database before backing up the log and
 view artifacts; Windows locks prevent other handles from reading an active log.
 The cache is replaceable; the only copy of a document log is not.
 
-Version 0.6.0 creates `FOLDLOG2` logs with persisted predecessor hashes. Existing
+Version 0.7.0 creates `FOLDLOG2` logs with persisted predecessor hashes. Existing
 `FOLDLOG1` logs open for reading and export; migrate into a new filename before
 appending:
 
@@ -167,7 +179,8 @@ obtaining its ownership locks; it refuses a live owner and validates the module
 before changing data. An I/O failure during reset is reported and may leave its
 outcome uncertain.
 
-When upgrading to 0.6.0, allow ordinary callback views to replay and obtain a
+Version 0.7.0 opens 0.6.0 logs, checkpoints and marked projections directly.
+When upgrading from before 0.6.0, allow ordinary callback views to replay and obtain a
 fresh snapshot. Give `materialize_jsonl_view` a **new dedicated path** and keep
 the original external stream. The helper refuses to overwrite unmarked caches
 from earlier releases. Existing `FOLDLOG2` document logs open directly.
@@ -270,6 +283,9 @@ python scripts/build_docs.py
 python scripts/check_docs.py --execute --browser
 python -m http.server 8000 --directory _site
 ```
+
+Set `FOLD_FUZZ=long` to run the long profiles of the differential and grouped
+reduction tests.
 
 The docs checker executes annotated Python examples in fresh temporary
 directories and checks links, search, and desktop/mobile rendering in Chromium.

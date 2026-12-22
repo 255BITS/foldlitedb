@@ -2,16 +2,55 @@
 
 Release dates below are UTC publication dates. See the
 [step-by-step upgrade guide](https://255bits.github.io/foldlitedb/upgrading.html)
-before moving existing databases to 0.6.0. Each version links its GitHub release;
+before moving existing databases to 0.7.0. Each version links its GitHub release;
 the 0.2.0 release also includes a receipt for its tested distributions.
 
-## Unreleased
+## [0.7.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.7.0) — 2026-12-22
+
+### Upgrading
+
+- Existing 0.6.0 logs, checkpoints, cursors and marked external projections open directly.
+- Raw `changes` requests now reject unknown options, including key selectors
+  that earlier versions silently ignored. Existing unfiltered requests,
+  snapshot cursors, logs, checkpoints and view modules remain compatible.
+- Opening an emptied log whose `.lock` file shows it was initialized now raises
+  `DatabaseError` instead of silently starting a new database. Restore the log
+  from a backup, or pass `reset=True` to start over. Missing logs, and empty
+  files without a completed lock, still open as new databases.
+- Recreate persisted `foldlitedb.reducers.bootstrap` values, which name the
+  bundled reducer's digest. `RustReducer` projections are unaffected.
+- Raise the Node.js versions used for authoring and testing portable views
+  to 22.24.0, 24.24.0 and 26.15.0.
+
+### Added
+
+- Add `filtered_changes` for portable views in Rust and Python, and
+  `filteredChanges` in the browser. Select one key, a range or a prefix.
+  Exact reads seek per-key history. Range and prefix reads bound scanned
+  versions and advance across nonmatches, even on empty pages.
+
+### Fixes
+
+- Fix `reset=True`, and an external projection's source or view change, leaving a
+  log that could not be opened if the process was killed partway through.
+- Fix a killed `migrate` leaving a destination that opened normally but was
+  missing batches. The destination now appears only when complete.
+- Reclaim the temporary file left by a killed checkpoint. Files named
+  `<log>.cache.<uuid>.tmp` left by earlier versions can be deleted while the
+  database is closed.
+- Fix an external projection failing permanently after 64 consecutive deltas
+  once all its groups together exceeded the 8 MiB log frame.
+- Keep the 0.6.0 spelling of numbers in log frames and view requests. The
+  updated serde_json writes `1e+22` for `1e22`, which could push a batch accepted by an
+  earlier version over the 256 KiB request limit during replay.
+
+### Security and maintenance
 
 - Update the native storage engine, Python extension and bundled WebAssembly
   reducer to serde_json 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
   RUSTSEC-2026-0659. Rebuild the reducer with the existing Rust 1.90.0 toolchain.
-- Raise the Node.js versions used for authoring and testing portable views
-  to 22.24.0, 24.24.0 and 26.15.0.
+- Add model-based, crash-injection and native/browser differential tests. The
+  `test` and `dev` extras now include Hypothesis.
 
 ## [0.6.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.6.0) — 2026-12-12
 

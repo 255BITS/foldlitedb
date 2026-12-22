@@ -45,7 +45,16 @@ spliced unchanged frames fail verification. Complete final-suffix removal needs
 an independently trusted end boundary and cannot be proved by a predecessor
 chain alone. FOLDLOG1 logs open read-only; Database.migrate(source, destination)
 verifies and copies their original batches to a new FOLDLOG2 log without changing
-the source or replacing an existing destination. The source format does not contain a view-module dependency.
+the source or replacing an existing destination. The copy is built under a reserved
+sidecar name and linked to its final name only when complete and synced, so a
+killed migration leaves no destination and can be repeated. The source format does not contain a view-module dependency.
+
+Creation and reset clear the lock marker, empty the log, write and sync the new
+header, and then restore the marker. After a crash, an incomplete marker beside
+an empty or partial header identifies an interrupted initialization, which
+the next open restarts. An empty log or partial header beside a complete marker is
+reported as data loss; an explicit reset can start over. A missing log is created.
+
 An ingestion operation validates identities, source order, limits, mapping, and
 reduction before writing. The engine appends the complete frame and syncs it
 before acknowledging the batch, then exposes its already-computed derived state.
@@ -66,7 +75,8 @@ batch first.
 
 `checkpoint()` writes an atomic derived snapshot, and graceful `close()` also
 checkpoints. Checkpoints are not written after every ingestion. Encoded cache
-snapshots are limited to 1 GiB. Checkpoint errors, including on close, are reported;
+snapshots are limited to 1 GiB. A killed checkpoint can leave one
+`.cache.tmp` file, which the next writable open removes. Checkpoint errors, including on close, are reported;
 they do not undo already-synced document batches. A failed close still releases
 the native handle. A valid snapshot
 must match the log identity, exact module digest, and verified prefix. The host
@@ -165,6 +175,8 @@ Rust crate exports them (`ABI_BUFFER_BYTES`, `MAX_BATCH_DOCUMENTS`,
 `MAX_BATCH_EMISSIONS`, `MAX_LOG_FRAME_BYTES`, `MAX_JSON_DEPTH`,
 `MAX_SAFE_INTEGER`) so embedding applications can pre-validate, and a limit error
 names the operation, the size, and the limit rather than a host-specific API.
+The native engine measures its own number spelling (`1e16`, `1.0`), which is kept
+stable across releases so an accepted batch always replays.
 
 Native execution uses Wasmi 2.0.6 with eager compilation so first and
 repeated calls on fresh stores pay the same guest fuel cost. Each portable operation,
@@ -223,6 +235,24 @@ unchanged. Existing 0.2.0 caches reconstruct the derived query index on load,
 preserving snapshot/change cursors and computation sequence allocation. A fresh
 query is required for an old paused query traversal; no log migration is needed.
 
+`changes` accepts only `since` and `limit`. A snapshot cursor describes the
+whole database at that position, regardless of the query selector.
+`filtered_changes` explicitly requires a selector and follows the live sequence
+from zero, a snapshot, or an ordinary change cursor. Every returned cursor
+wraps a normal position with a format tag and a SHA-256 digest of the canonical
+query selector and inclusive flags. This keeps the cursor small and detects a
+changed selector even when polling again after a complete page. Only
+`filtered_changes` with the same selector accepts this cursor. The application
+must enforce access policy independently. A client can supply its own keys or
+construct a cursor, and sequence gaps or scan counts can reveal activity.
+
+Both hosts binary-search per-key versions for exact keys. Ranges and prefixes
+seek the global history by sequence and check each key in that order. A page
+stops at `limit` matching rows or `scan_limit` inspected versions. Its cursor
+points at the last inspected version while more work remains. At exhaustion it
+advances to the current database sequence, including documents with no group
+updates. No new data is written to the log or checkpoint.
+
 `rows()` and `documents()` pin their prefix on first iteration and release the
 engine between pages. No lock spans a yield into application code. The persistent
 file's ownership lock is retained for the database lifetime. Cursors are local
@@ -242,7 +272,10 @@ The browser worker runs the same module bytes, with JavaScript owning grouping
 and in-memory storage. It does not run the Rust log engine and has no persistent
 browser storage yet. Export and replay resolved documents to preserve work.
 Worker deadlines, retained-byte limits, and document/group/history caps bound
-this preview's requests and retained data. A timeout discards its memory.
+this preview's requests and retained data. It bounds every payload, including
+reserved sources, to 256 KiB of JavaScript JSON, where `1e16` takes 17 digits. A
+document close to the limit can therefore be accepted natively and rejected here;
+accepted documents produce the same rows. A timeout discards its memory.
 
 ## Python callbacks and external projections
 
@@ -274,7 +307,10 @@ progress and grouped state together. It cannot reconstruct external documents
 from its own cache. A source generation or view/reducer/reference change rereads
 the external source. The materializer verifies the projection marker and
 every cursor/checkpoint pair while holding ownership locks before it can
-replace an obsolete projection. An unmarked or mixed log requires a fresh path.
+replace an obsolete projection. Runs append changed groups and compact to a full
+snapshot after 64 such deltas. If the snapshot would exceed the 8 MiB frame, the
+chain continues and compaction is tried again later. The first run and any run that
+changes every group still need all groups to fit one frame. An unmarked or mixed log requires a fresh path.
 
 Sources beginning with _ are reserved metadata, retained/exported/replayed and
 advancing source progress while excluded from view computation in both hosts.
@@ -294,6 +330,10 @@ and explicit rebuild. Rebuild and live execution must agree on structured keys,
 ordered state, and results. Snapshot/change continuity survives a valid cache
 reopen and fails explicitly after a new generation. Native and actual browser
 execution must agree for the same module and supported numerical inputs.
+
+Model-based, crash-injection and cross-host differential suites check these
+properties against oracles that share no engine code. They run short profiles by
+default; `FOLD_FUZZ=long` runs the long ones.
 
 Installation checks exercise built wheels without local compilers, and source
 distributions with build prerequisites. Release publication runs after package verification. Future

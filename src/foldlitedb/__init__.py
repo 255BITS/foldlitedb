@@ -6,6 +6,7 @@ from .types import (
     DatabaseError,
     Document,
     DocumentConflict,
+    FilteredChangePage,
     GenerationMismatch,
     IngestResult,
     Row,
@@ -17,11 +18,11 @@ from .database import Database, OrderedFold, RustReducer, View, portable_assets
 PortableDatabase = Database
 PortableView = View
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "ChangePage", "CursorExpired", "Database", "DatabaseError", "Document",
-    "DocumentConflict", "GenerationMismatch", "IngestResult", "OrderedFold",
+    "DocumentConflict", "FilteredChangePage", "GenerationMismatch", "IngestResult", "OrderedFold",
     "PortableDatabase", "PortableView", "Row", "RustReducer",
     "Snapshot", "SourceOrderError", "View", "portable_assets",
 ]

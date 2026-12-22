@@ -327,6 +327,8 @@ fn derived_query_index_and_continuations_survive_valid_checkpoint_reopen() {
         &mut engine,
         json!({"op":"query","start_key":2,"end_key":10,"limit":1}),
     );
+    let checkpoint = execute(&mut engine, json!({"op":"filtered_changes","key":2}));
+    let resume = json!({"op":"filtered_changes","key":2,"since":checkpoint["cursor"]});
     let log = std::fs::read(&path).unwrap();
     drop(engine);
     let mut reopened = Engine::open(path.to_str().unwrap(), &module).unwrap();
@@ -342,13 +344,184 @@ fn derived_query_index_and_continuations_survive_valid_checkpoint_reopen() {
     );
     assert_eq!(second["rows"][0]["key"], 10);
     assert_eq!(second["complete"], true);
+    assert_eq!(execute(&mut reopened, resume.clone())["rows"], json!([]));
     assert_eq!(std::fs::read(&path).unwrap(), log);
     drop(reopened);
     std::fs::remove_file(path.with_file_name("keys.fold.cache")).unwrap();
     let mut rebuilt = Engine::open(path.to_str().unwrap(), &module).unwrap();
     assert_eq!(query_keys(&mut rebuilt, json!({})), fixture()["keys"]);
+    assert!(rebuilt.execute(resume).unwrap_err().contains("generation"));
     assert!(rebuilt
         .execute(json!({"op":"query","start_key":2,"end_key":10,
         "cursor":first["cursor"],"after":first["after"]}))
         .is_err());
+}
+
+#[test]
+fn filtered_changes_apply_query_collation_in_original_sequence_order() {
+    let mut engine = engine();
+    ingest_keys(&mut engine);
+    let changes = execute(&mut engine, json!({"op":"changes","limit":1024}));
+    for mut selector in [
+        json!({"key":null}),
+        json!({"key":2.0}),
+        json!({"key":{"a":2.0}}),
+        json!({"prefix":"ali"}),
+        json!({"prefix":["sales","alice"]}),
+        json!({"prefix":[[0.0]]}),
+        json!({"start_key":null,"end_key":true,"inclusive_start":false}),
+        json!({"end_key":null}),
+        json!({"start_key":10,"end_key":2}),
+        json!({"start_key":["sales"],"end_key":["sales","alice",10],"inclusive_end":false}),
+    ] {
+        let selected = query_keys(&mut engine, selector.clone());
+        let expected: Vec<_> = changes["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| selected.as_array().unwrap().contains(&row["key"]))
+            .collect();
+        selector["op"] = json!("filtered_changes");
+        let page = execute(&mut engine, selector.clone());
+        assert_eq!(page["rows"], json!(expected), "{selector}");
+        assert_eq!(page["complete"], true);
+    }
+}
+
+#[test]
+fn filtered_changes_bound_scans_advance_empty_pages_and_seek_exact_keys() {
+    let mut engine = Engine::open(":memory:", METRICS).unwrap();
+    let snapshot = execute(&mut engine, json!({"op":"query"}));
+    let batch = json!({"op":"ingest","documents":[
+        {"payload":{"metric":"a","value":1}},
+        {"payload":{"metric":"b","value":2}},
+        {"payload":{"metric":"c","value":3}}
+    ]});
+    execute(&mut engine, batch.clone());
+    let mut selected = json!({"op":"filtered_changes","prefix":"c","scan_limit":1,
+                              "since":snapshot["cursor"]});
+    for _ in 0..2 {
+        let empty = execute(&mut engine, selected.clone());
+        assert_eq!(empty["scanned"], 1);
+        assert_eq!(empty["rows"], json!([]));
+        assert_eq!(empty["complete"], false);
+        assert_ne!(empty["cursor"], selected["since"]);
+        selected["since"] = empty["cursor"].clone();
+    }
+    // Changes follow live commits, including those made between pages.
+    execute(&mut engine, batch);
+    selected["scan_limit"] = json!(1024);
+    selected["limit"] = json!(1);
+    let first = execute(&mut engine, selected.clone());
+    assert_eq!(first["rows"][0]["result"]["sum"], 3);
+    assert_eq!(first["scanned"], 1);
+    assert_eq!(first["complete"], false);
+    selected["since"] = first["cursor"].clone();
+    let second = execute(&mut engine, selected.clone());
+    assert_eq!(second["rows"][0]["result"]["sum"], 6);
+    assert_eq!(second["scanned"], 3);
+    assert_eq!(second["complete"], true);
+    // A per-key seek skips unrelated versions even with a one-version budget.
+    let partial = execute(&mut engine, json!({"op":"changes","limit":1}));
+    let exact = execute(
+        &mut engine,
+        json!({"op":"filtered_changes","key":"c",
+                                           "since":partial["cursor"],"scan_limit":1}),
+    );
+    assert_eq!(exact["rows"], first["rows"]);
+    assert_eq!(exact["scanned"], 1);
+    assert_eq!(exact["complete"], false);
+    let missing = execute(
+        &mut engine,
+        json!({"op":"filtered_changes","key":"missing"}),
+    );
+    assert_eq!(missing["scanned"], 0);
+    assert_eq!(missing["complete"], true);
+
+    // Even non-emitting documents advance a completed poll's high-water mark.
+    execute(
+        &mut engine,
+        json!({"op":"ingest","documents":[{"source":"_internal","payload":{}}]}),
+    );
+    selected["since"] = second["cursor"].clone();
+    let empty = execute(&mut engine, selected.clone());
+    assert_eq!(empty["complete"], true);
+    assert_eq!(empty["scanned"], 0);
+    assert_ne!(empty["cursor"], selected["since"]);
+    selected["since"] = empty["cursor"].clone();
+    assert_eq!(execute(&mut engine, selected), empty);
+}
+
+#[test]
+fn change_requests_reject_ignored_selectors_and_incompatible_tokens() {
+    let mut engine = engine();
+    for option in [
+        "key",
+        "prefix",
+        "start_key",
+        "end_key",
+        "inclusive_end",
+        "scan_limit",
+        "filter",
+    ] {
+        assert!(
+            engine.execute(json!({"op":"changes",option:null})).is_err(),
+            "{option}"
+        );
+    }
+    for options in [
+        json!({}),
+        json!({"inclusive_end":true}),
+        json!({"key":null,"prefix":""}),
+        json!({"key":1,"typo":2}),
+        json!({"prefix":null}),
+        json!({"end_key":null,"inclusive_end":1}),
+        json!({"key":1,"scan_limit":0}),
+        json!({"key":1,"scan_limit":1025}),
+        json!({"key":1,"scan_limit":false}),
+        json!({"key":1,"since":"["}),
+    ] {
+        let mut request = options.clone();
+        request["op"] = json!("filtered_changes");
+        assert!(engine.execute(request).is_err(), "{options}");
+    }
+    let first = execute(
+        &mut engine,
+        json!({"op":"filtered_changes","start_key":2,"limit":1}),
+    );
+    for mut request in [
+        json!({"op":"filtered_changes","start_key":2,"inclusive_start":false}),
+        json!({"op":"filtered_changes","start_key":3}),
+        json!({"op":"filtered_changes","prefix":"x"}),
+        json!({"op":"changes"}),
+    ] {
+        request["since"] = first["cursor"].clone();
+        assert!(engine.execute(request).is_err());
+    }
+    assert!(engine
+        .execute(json!({"op":"query","cursor":first["cursor"]}))
+        .is_err());
+    let last = execute(
+        &mut engine,
+        json!({"op":"filtered_changes","start_key":2.0,
+                                      "inclusive_start":true,"since":first["cursor"]}),
+    );
+    assert_eq!(last["complete"], true);
+    assert!(engine
+        .execute(json!({"op":"filtered_changes","start_key":3,
+                                        "since":last["cursor"]}))
+        .is_err());
+}
+
+#[test]
+fn change_cursor_size_does_not_grow_with_the_selector() {
+    let mut engine = engine();
+    let prefix = "private".repeat(1024);
+    let mut request = json!({"op":"filtered_changes","prefix":prefix});
+    let page = execute(&mut engine, request.clone());
+    let token = page["cursor"].as_str().unwrap();
+    assert!(token.len() < 256);
+    assert!(!token.contains("private"));
+    request["since"] = page["cursor"].clone();
+    assert_eq!(execute(&mut engine, request)["cursor"], page["cursor"]);
 }

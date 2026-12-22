@@ -1,5 +1,6 @@
 //! Immutable, checksummed batches are authoritative; checkpoints are disposable.
 use crate::{
+    json::write_wire_json,
     state::{validate_record, IdentityKey, RetainedDocument, State},
     Result, MAX_BATCH_DOCUMENTS,
 };
@@ -62,6 +63,8 @@ pub(crate) struct Disk {
     pub poisoned: bool,
     legacy: bool,
     read_only_handle: bool,
+    // A migration writes here; `path` appears only once every batch is copied.
+    staging: Option<PathBuf>,
 }
 
 pub(crate) enum Storage {
@@ -208,8 +211,58 @@ fn header_version(id: Uuid, legacy: bool) -> Vec<u8> {
     bytes
 }
 
+/// Under exclusive ownership a fixed name lets the next writer replace a file
+/// left by a killed process, instead of retaining one copy per interruption.
+fn stale_files(path: &Path) -> [PathBuf; 2] {
+    [
+        sibling(path, ".cache.tmp"),
+        sibling(path, ".cache.migration.tmp"),
+    ]
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(error(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Synced before the log changes, because an empty log beside a complete marker
+/// is reported as data loss.
+fn clear_lock_marker(lock: &mut File) -> Result<()> {
+    lock.set_len(0).map_err(error)?;
+    lock.sync_all().map_err(error)
+}
+
+fn write_lock_marker(lock: &mut File, path: &Path) -> Result<()> {
+    lock.seek(SeekFrom::Start(0)).map_err(error)?;
+    if take_failure("lock-marker-short-write") {
+        lock.write_all(&LOCK_MAGIC[..4]).map_err(error)?;
+        return Err("Native storage: injected incomplete lock marker".into());
+    }
+    lock.write_all(LOCK_MAGIC).map_err(error)?;
+    lock.set_len(LOCK_MAGIC.len() as u64).map_err(error)?;
+    lock.sync_all().map_err(error)?;
+    sync_directory(path)
+}
+
 // The coordination and log locks must both be held throughout initialization.
-fn write_new_header(file: &mut File, path: &Path) -> Result<(String, [u8; 32])> {
+//
+// An incomplete lock marker records that initialization is in progress. Clear
+// it first, and remove old frames before writing the new identity: a process
+// killed at any step then leaves the old log, an empty file, or a partial
+// header that the next open can recognize and restart. The caller writes the
+// marker again once the header is durable.
+fn write_new_header(
+    file: &mut File,
+    lock: Option<&mut File>,
+    path: &Path,
+) -> Result<(String, [u8; 32])> {
+    if let Some(lock) = lock {
+        clear_lock_marker(lock)?;
+    }
+    file.set_len(0).map_err(error)?;
+    io_boundary("new-log-truncated")?;
     let id = Uuid::new_v4();
     let bytes = header_version(id, false);
     file.seek(SeekFrom::Start(0)).map_err(error)?;
@@ -218,7 +271,6 @@ fn write_new_header(file: &mut File, path: &Path) -> Result<(String, [u8; 32])> 
         return Err("Native storage: injected incomplete log header".into());
     }
     file.write_all(&bytes).map_err(error)?;
-    file.set_len(HEADER_SIZE).map_err(error)?;
     io_boundary("new-log-header-sync")?;
     file.sync_all().map_err(error)?;
     sync_directory(path)?;
@@ -333,9 +385,14 @@ impl Storage {
             return Err("Migration destination already exists".into());
         }
         let lock_path = sibling(&path, ".lock");
-        if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let lock_metadata = fs::symlink_metadata(&lock_path);
+        if lock_metadata
+            .as_ref()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
             return Err("Native lock path must not be a symbolic link".into());
         }
+        let lock_existed = lock_metadata.is_ok();
         let validate_lock_marker = |handle: &mut File| -> Result<usize> {
             let lock_size = handle.metadata().map_err(error)?.len();
             if lock_size > LOCK_MAGIC.len() as u64 {
@@ -348,51 +405,69 @@ impl Storage {
             }
             Ok(lock_bytes.len())
         };
-        let (mut lock, lock_bytes_len, writable_lock, deferred_lock_err) = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-        {
-            Ok(mut handle) => {
-                handle.try_lock().map_err(|e| {
-                    format!("Native storage is already open or cannot be locked: {e}")
-                })?;
-                let len = validate_lock_marker(&mut handle)?;
-                (Some(handle), len, true, None)
-            }
-            Err(lock_err)
-                if !reset
-                    && !create_new
-                    && matches!(
-                        lock_err.kind(),
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) =>
+        let (mut lock, mut lock_bytes_len, writable_lock, deferred_lock_err) =
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
             {
-                match File::open(&lock_path) {
-                    Ok(mut handle) => {
-                        handle
-                            .try_lock()
-                            .or_else(|_| handle.try_lock_shared())
-                            .map_err(|e| {
-                                format!("Native storage is already open or cannot be locked: {e}")
-                            })?;
-                        let len = validate_lock_marker(&mut handle)?;
-                        (Some(handle), len, false, Some(error(lock_err)))
-                    }
-                    Err(open_err) if open_err.kind() == std::io::ErrorKind::NotFound => {
-                        (None, LOCK_MAGIC.len(), false, Some(error(lock_err)))
-                    }
-                    Err(_) => return Err(error(lock_err)),
+                Ok(mut handle) => {
+                    handle.try_lock().map_err(|e| {
+                        format!("Native storage is already open or cannot be locked: {e}")
+                    })?;
+                    let len = validate_lock_marker(&mut handle)?;
+                    (Some(handle), len, true, None)
                 }
-            }
-            Err(lock_err) => return Err(error(lock_err)),
-        };
+                Err(lock_err)
+                    if !reset
+                        && !create_new
+                        && matches!(
+                            lock_err.kind(),
+                            std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                {
+                    match File::open(&lock_path) {
+                        Ok(mut handle) => {
+                            handle
+                                .try_lock()
+                                .or_else(|_| handle.try_lock_shared())
+                                .map_err(|e| {
+                                    format!(
+                                        "Native storage is already open or cannot be locked: {e}"
+                                    )
+                                })?;
+                            let len = validate_lock_marker(&mut handle)?;
+                            (Some(handle), len, false, Some(error(lock_err)))
+                        }
+                        Err(open_err) if open_err.kind() == std::io::ErrorKind::NotFound => {
+                            (None, LOCK_MAGIC.len(), false, Some(error(lock_err)))
+                        }
+                        Err(_) => return Err(error(lock_err)),
+                    }
+                }
+                Err(lock_err) => return Err(error(lock_err)),
+            };
         // A legacy primary named `<other>.cache` must never be treated as a
         // disposable accelerator. Check even when that other primary is absent.
         validate_sidecar(&sibling(&path, ".cache"))?;
+        let staging = create_new.then(|| sibling(&path, ".cache.migration.tmp"));
+        if writable_lock && !migration_source {
+            // No live process can own these: they are written only under this lock.
+            for stale in stale_files(&path) {
+                remove_if_present(&stale)?;
+            }
+        }
+        let data_path = staging.as_deref().unwrap_or(&path);
+        let log_existed = fs::symlink_metadata(data_path).is_ok();
+        if !log_existed && writable_lock && !migration_source && lock_bytes_len > 0 {
+            // The log was removed but its lock was kept. Clear the marker before
+            // creating the file, or a crash here would look like an emptied log.
+            clear_lock_marker(lock.as_mut().expect("writable lock handle"))?;
+            lock_bytes_len = 0;
+        }
         let mut options = OpenOptions::new();
         options.read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -414,7 +489,7 @@ impl Storage {
         let (mut file, read_only_handle) = if migration_source {
             (File::open(&path).map_err(error)?, true)
         } else {
-            match options.open(&path) {
+            match options.open(data_path) {
                 Ok(handle) => (handle, false),
                 Err(write_err) if !reset && !create_new => match File::open(&path) {
                     Ok(handle) => (handle, true),
@@ -435,11 +510,34 @@ impl Storage {
                     format!("Native storage is already open or cannot be locked: {e}")
                 })?;
             }
-            if !read_only_handle && (reset || file.metadata().map_err(error)?.len() == 0) {
+            let mut marker_complete = lock_bytes_len == LOCK_MAGIC.len();
+            let length = file.metadata().map_err(error)?.len();
+            if length == 0 && log_existed && lock_existed && marker_complete && !reset {
+                return Err("Native log is empty, but its lock file shows that it was \
+                            initialized. Restore the log from a backup, or reset the \
+                            database to start over"
+                    .into());
+            }
+            // The marker is completed only after a durable header. A partial
+            // header beside an existing incomplete marker is therefore an
+            // interrupted initialization, which cannot have accepted a batch.
+            // Without that evidence a short file is a damaged log: report it.
+            let interrupted = || -> Result<bool> {
+                if !lock_existed || marker_complete || length >= HEADER_SIZE {
+                    return Ok(false);
+                }
+                let mut partial = vec![0; length.min(8) as usize];
+                (&file).seek(SeekFrom::Start(0)).map_err(error)?;
+                (&file).read_exact(&mut partial).map_err(error)?;
+                Ok(LOG_MAGIC.starts_with(&partial))
+            };
+            if !read_only_handle && (reset || length == 0 || interrupted()?) {
                 // Keep both coordination and data inode locks for the entire reset.
                 // A reset is explicitly destructive; I/O failure is reported rather
                 // than hidden, and the stable lock inode is never removed.
-                write_new_header(&mut file, &path)?;
+                let marker = lock.as_mut().filter(|_| writable_lock);
+                write_new_header(&mut file, marker, data_path)?;
+                marker_complete = false;
             }
             let mut bytes = [0u8; HEADER_SIZE as usize];
             file.seek(SeekFrom::Start(0)).map_err(error)?;
@@ -465,21 +563,10 @@ impl Storage {
             }
             let id = Uuid::from_slice(&bytes[8..24]).map_err(error)?.to_string();
             let prefix: [u8; 32] = Sha256::digest(bytes).into();
-            if writable_lock && lock_bytes_len != LOCK_MAGIC.len() {
-                let lock_handle = lock.as_mut().expect("writable lock handle");
+            if writable_lock && !marker_complete {
                 // Recover only a bounded known marker prefix, and only after
                 // the primary file has been locked and its header validated.
-                lock_handle.seek(SeekFrom::Start(0)).map_err(error)?;
-                if take_failure("lock-marker-short-write") {
-                    lock_handle.write_all(&LOCK_MAGIC[..4]).map_err(error)?;
-                    return Err("Native storage: injected incomplete lock marker".into());
-                }
-                lock_handle.write_all(LOCK_MAGIC).map_err(error)?;
-                lock_handle
-                    .set_len(LOCK_MAGIC.len() as u64)
-                    .map_err(error)?;
-                lock_handle.sync_all().map_err(error)?;
-                sync_directory(&path)?;
+                write_lock_marker(lock.as_mut().expect("writable lock handle"), &path)?;
             }
             Ok((id, prefix, legacy))
         })();
@@ -489,7 +576,7 @@ impl Storage {
                 if create_new {
                     // `create_new` proved this file belongs to this migration;
                     // retain coordination ownership while removing a failed init.
-                    if let Err(cleanup) = remove_created_destination(file, &path) {
+                    if let Err(cleanup) = remove_created_destination(file, data_path) {
                         return Err(format!("{failure}; could not remove incomplete migration destination: {cleanup}"));
                     }
                 }
@@ -507,6 +594,7 @@ impl Storage {
             poisoned: false,
             legacy,
             read_only_handle,
+            staging,
         }))
     }
 
@@ -525,7 +613,14 @@ impl Storage {
         if disk.legacy || disk.read_only_handle {
             return Err("Cannot reset a read-only projection log".into());
         }
-        let (id, prefix) = write_new_header(&mut disk.file, &disk.path).map_err(|failure| {
+        let initialized = (|| {
+            let header = write_new_header(&mut disk.file, disk._lock.as_mut(), &disk.path)?;
+            if let Some(lock) = disk._lock.as_mut() {
+                write_lock_marker(lock, &disk.path)?;
+            }
+            Ok::<_, String>(header)
+        })();
+        let (id, prefix) = initialized.map_err(|failure| {
             disk.poisoned = true;
             format!("{failure}; reset outcome may be uncertain, close and reopen")
         })?;
@@ -596,6 +691,47 @@ impl Storage {
                 });
             }
         }
+        copied.publish_new_destination()
+    }
+
+    /// Give a completely copied and synced log its final name. Until now a
+    /// killed migration leaves no destination, rather than one that opens
+    /// normally while missing its later batches.
+    fn publish_new_destination(self) -> Result<()> {
+        let Self::Disk(disk) = self else {
+            return Ok(());
+        };
+        let Disk {
+            file,
+            _lock,
+            path,
+            staging,
+            ..
+        } = disk;
+        let staging = staging.ok_or("Migration destination was not staged")?;
+        // Windows opens the new file without sharing, which would block linking.
+        #[cfg(windows)]
+        drop(file);
+        let published = match fs::hard_link(&staging, &path) {
+            Ok(()) => fs::remove_file(&staging).map_err(error),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err("Migration destination already exists".into())
+            }
+            // Some filesystems have no hard links. The coordination lock still
+            // excludes other engines between this check and the rename.
+            Err(_) if fs::symlink_metadata(&path).is_err() => {
+                fs::rename(&staging, &path).map_err(error)
+            }
+            Err(e) => Err(error(e)),
+        };
+        if published.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        published?;
+        sync_directory(&path)?;
+        #[cfg(not(windows))]
+        drop(file);
+        drop(_lock);
         Ok(())
     }
 
@@ -604,9 +740,13 @@ impl Storage {
             return Ok(());
         };
         let Disk {
-            file, _lock, path, ..
+            file,
+            _lock,
+            path,
+            staging,
+            ..
         } = disk;
-        remove_created_destination(file, &path)?;
+        remove_created_destination(file, staging.as_deref().unwrap_or(&path))?;
         drop(_lock);
         Ok(())
     }
@@ -742,7 +882,14 @@ impl Storage {
         };
         let destination = sibling(&disk.path, ".cache");
         validate_sidecar(&destination)?;
-        let temporary = sibling(&disk.path, &format!(".cache.{}.tmp", Uuid::new_v4()));
+        let temporary = if disk.read_only_handle {
+            // Read-only legacy logs can have several simultaneous readers.
+            sibling(&disk.path, &format!(".cache.{}.tmp", Uuid::new_v4()))
+        } else {
+            let [temporary, _] = stale_files(&disk.path);
+            remove_if_present(&temporary)?;
+            temporary
+        };
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -842,7 +989,7 @@ fn validate_memory_frame<T: Serialize>(value: &T) -> Result<()> {
         }
     }
     let mut counter = FrameLimitWriter(0);
-    if serde_json::to_writer(&mut counter, value).is_err()
+    if write_wire_json(&mut counter, value).is_err()
         || counter.0 == 0
         || counter.0 > MAX_FRAME_BYTES
     {
@@ -984,7 +1131,7 @@ impl Disk {
         }
         let mut frame = Vec::with_capacity(FRAME_HEADER + 256);
         frame.resize(FRAME_HEADER, 0);
-        serde_json::to_writer(&mut frame, payload_value).map_err(error)?;
+        write_wire_json(&mut frame, payload_value).map_err(error)?;
         let payload_len = frame.len() - FRAME_HEADER;
         if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
             return Err("Document batch exceeds native log frame limit of 8 MiB".into());
@@ -1175,6 +1322,38 @@ mod failure_tests {
     }
 
     #[test]
+    fn interrupted_initialization_restarts_but_a_damaged_header_is_reported() {
+        for boundary in [
+            "new-log-truncated",
+            "new-log-header-short-write",
+            "new-log-header-sync",
+            "lock-marker-short-write",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("documents.fold");
+            let name = path.to_str().unwrap();
+            let mut owner = open(&path);
+            owner.execute(request("old", 1)).unwrap();
+            drop(owner);
+            inject(boundary);
+            assert!(Engine::open_with_options(name, MODULE, true).is_err());
+            // Neither the old frames nor a partial header may block this path.
+            let mut restarted = open(&path);
+            let stats = restarted.execute(json!({"op":"stats"})).unwrap();
+            assert_eq!(stats["documents"], 0, "{boundary}");
+            restarted.execute(request("new", 2)).unwrap();
+            drop(restarted);
+
+            // The same short header beside a complete marker is data loss.
+            let short = fs::read(&path).unwrap()[..28].to_vec();
+            fs::write(&path, &short).unwrap();
+            let error = Engine::open(name, MODULE).err().unwrap();
+            assert!(error.contains("incomplete header"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), short);
+        }
+    }
+
+    #[test]
     fn relative_paths_survive_directory_changes() {
         // CWD is process-wide, so change it only inside a dedicated child.
         const CHILD: &str = "FOLD_STORAGE_CWD_CHILD";
@@ -1226,6 +1405,7 @@ mod failure_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("copy.fold");
         let copy = super::Storage::open_mode(&path, false, true, false).unwrap();
+        let path = super::sibling(&path, ".cache.migration.tmp");
         fs::rename(&path, directory.path().join("moved.fold")).unwrap();
         fs::write(&path, b"new occupant").unwrap();
         assert!(copy

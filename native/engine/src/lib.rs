@@ -1,5 +1,6 @@
 //! An immutable native document log with disposable portable Wasm view caches.
 mod callback;
+mod changes;
 mod json;
 mod projection;
 mod query;
@@ -25,8 +26,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use state::{
-    document_value, get_identity, get_position, version_value, version_value_with_key, Document,
-    IdentityKey, PositionKey, RetainedDocument, Stage, State, Version,
+    document_value, get_identity, get_position, version_value_with_key, Document, IdentityKey,
+    PositionKey, RetainedDocument, Stage, State, Version,
 };
 use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 use storage::{Batch, Storage};
@@ -426,7 +427,8 @@ impl Engine {
                 Ok(json!(encoded))
             }
             "query" => self.query(&request),
-            "changes" => self.changes(&request),
+            "changes" => self.changes(&request, false),
+            "filtered_changes" => self.changes(&request, true),
             "documents" => self.documents(&request),
             "get" => self.get(&request).map_err(Into::into),
             "stats" => self.stats().map_err(Into::into),
@@ -756,26 +758,6 @@ impl Engine {
             Some(selector.token(&cursor, last_canonical_key.unwrap()))
         };
         Ok(json!({"rows":rows,"cursor":cursor,"after":after,"complete":complete}))
-    }
-
-    fn changes(&self, request: &Value) -> TypedResult<Value> {
-        let current = self.state.sequence;
-        let since = self.parse_cursor(request.get("since"), true)?;
-        let limit = page_limit(request)?;
-        let start = self.state.history.partition_point(|v| v.sequence <= since);
-        let mut rows = self.state.history[start..]
-            .iter()
-            .take(limit + 1)
-            .map(version_value)
-            .collect::<Result<Vec<_>>>()?;
-        let complete = rows.len() <= limit;
-        rows.truncate(limit);
-        let sequence = if complete {
-            current
-        } else {
-            rows.last().unwrap()["sequence"].as_u64().unwrap()
-        };
-        Ok(json!({"rows":rows,"cursor":self.cursor(sequence),"complete":complete}))
     }
 
     fn documents(&self, request: &Value) -> TypedResult<Value> {

@@ -1,6 +1,8 @@
 /* One view, one isolated worker. Retained documents and committed view state are
    in memory; reload the page to discard them, or export documents for replay. */
-import {ViewModule, ViewError, canonical, canonicalValidated, compareKeys, scalarCompare, databaseRequestJSON} from './host.js';
+import {
+  ViewModule, ViewError, SELECTOR_FIELDS, canonical, canonicalValidated, compareKeys, scalarCompare, databaseRequestJSON, sha256Hex
+} from './host.js';
 import {DocumentConflict, SourceOrderError, CursorExpired, serializeError} from './errors.js';
 
 const utf8 = new TextEncoder();
@@ -43,7 +45,7 @@ function mapPayloads(view, documents) {
 }
 
 const cursorRecovery = ' Obtain a fresh snapshot with await db.query() and replace the previous results before resuming changes.';
-const QUERY_FORMAT = 'foldlite-query-v1';
+const QUERY_FORMAT = 'foldlite-query-v1', CHANGES_FORMAT = 'foldlite-changes-v1';
 
 function querySelector(request) {
   const selector = {};
@@ -56,7 +58,7 @@ function querySelector(request) {
   const range = Object.hasOwn(request, 'start_key') || Object.hasOwn(request, 'end_key');
   if (Number(exact) + Number(prefix) + Number(range) > 1) throw new ViewError('key, range bounds, and prefix are mutually exclusive');
   if (prefix && typeof request.prefix !== 'string' && !Array.isArray(request.prefix)) throw new ViewError('prefix must be a string or array');
-  for (const name of ['key', 'start_key', 'end_key', 'prefix']) {
+  for (const name of SELECTOR_FIELDS) {
     if (Object.hasOwn(request, name)) selector[name] = request[name];
   }
   return selector;
@@ -84,15 +86,16 @@ class MemoryDatabase {
     this.view = view;
     this.epoch = globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     this.sequence = 0; this.documents = []; this.batches = []; this.identities = new Map(); this.positions = new Map();
-    this.checkpoints = new Map(); this.states = new Map(); this.history = []; this.historyEntries = []; this.documentBytes = 0; this.historyBytes = 0;
+    this.checkpoints = new Map(); this.states = new Map(); this.history = []; this.versions = new Map(); this.documentBytes = 0; this.historyBytes = 0;
   }
   cursor(sequence = this.sequence) { return `${this.epoch}:${this.view.spec.sha256}:${sequence}`; }
   readCursor(cursor, forChanges = false) {
     if (cursor === undefined || cursor === null) return forChanges ? 0 : this.sequence;
     if (forChanges && cursor === 0) return 0;
     if (typeof cursor !== 'string') throw new ViewError('Cursor must be an opaque cursor string');
-    if (!cursor.startsWith(`${this.epoch}:${this.view.spec.sha256}:`)) throw new CursorExpired('Cursor belongs to another database or view module.' + cursorRecovery);
-    const tail = cursor.slice(cursor.lastIndexOf(':') + 1);
+    const prefix = `${this.epoch}:${this.view.spec.sha256}:`;
+    if (!cursor.startsWith(prefix)) throw new CursorExpired('Cursor belongs to another database or view module.' + cursorRecovery);
+    const tail = cursor.slice(prefix.length);
     if (!/^(0|[1-9][0-9]*)$/.test(tail)) throw new ViewError('Invalid cursor sequence');
     const sequence = Number(tail);
     if (!Number.isSafeInteger(sequence)) throw new ViewError('Invalid cursor sequence');
@@ -115,7 +118,7 @@ class MemoryDatabase {
     const getPosition = key => stagedPositions.get(key) ?? this.positions.get(key);
     const getCheckpoint = source => stagedCheckpoints.has(source) ? stagedCheckpoints.get(source) : this.checkpoints.get(source);
     const getState = key => stagedStates.get(key) ?? this.states.get(key);
-    const appended = [], events = [], eventEntries = [], resolved = [];
+    const appended = [], resolved = [];
     let sequence = this.sequence, documentBytes = this.documentBytes, historyBytes = this.historyBytes, replayed = 0;
     for (const supplied of input) {
       if (!supplied || Array.isArray(supplied) || typeof supplied !== 'object' || !Object.hasOwn(supplied, 'payload')) throw new ViewError('Each document needs a payload');
@@ -176,23 +179,31 @@ class MemoryDatabase {
         const [encoded, group] = ordered[index], {state, result} = reduced[index];
         const row = {key: group.key, state, result, sequence: ++sequence};
         if (!this.states.has(encoded) && !stagedStates.has(encoded)) totalGroups++;
-        stagedStates.set(encoded, row); events.push(row); eventEntries.push([encoded, row]); historyBytes += bytes(row);
+        stagedStates.set(encoded, row); historyBytes += bytes(row);
       }
-      if (totalGroups > MAX_GROUPS || this.history.length + events.length > MAX_EVENTS || historyBytes > MAX_HISTORY_BYTES) throw new ViewError('In-memory view history limit reached; export your documents');
+      if (totalGroups > MAX_GROUPS || this.history.length + stagedStates.size > MAX_EVENTS || historyBytes > MAX_HISTORY_BYTES) throw new ViewError('In-memory view history limit reached; export your documents');
     }
     // Commit every retained record, checkpoint, state, and change together.
     for (const [key, value] of stagedIdentities) this.identities.set(key, value);
     for (const [key, value] of stagedPositions) this.positions.set(key, value);
     for (const [key, value] of stagedCheckpoints) this.checkpoints.set(key, value);
-    for (const [key, value] of stagedStates) this.states.set(key, value);
-    this.documents.push(...appended); this.history.push(...events); this.historyEntries.push(...eventEntries); this.sequence = sequence;
+    // A batch emits one row per key. Both indexes share these rows in sequence order.
+    for (const [key, row] of stagedStates) {
+      this.states.set(key, row);
+      this.history.push(row);
+      if (!this.versions.has(key)) this.versions.set(key, []);
+      this.versions.get(key).push(row);
+    }
+    this.documents.push(...appended); this.sequence = sequence;
     if (appended.length) this.batches.push(appended);
     this.documentBytes = documentBytes; this.historyBytes = historyBytes;
     return {documents: resolved, inserted: appended.length, replayed, sequence, cursor: this.cursor()};
   }
-  limit(request) {
-    const limit = request.limit ?? 100;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1024) throw new ViewError('Page limit must be between 1 and 1024');
+  limit(request, field = 'limit', fallback = 100) {
+    const limit = request[field];
+    // Older page APIs accept explicit null for the default page size.
+    if (limit === undefined || (limit === null && request.op !== 'filtered_changes')) return fallback;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1024) throw new ViewError(`${field} must be between 1 and 1024`);
     return limit;
   }
   page(request, kind) {
@@ -220,9 +231,7 @@ class MemoryDatabase {
     if (typeof cursor !== 'string') throw new ViewError('Page cursor must be an opaque string');
     const snapshot = this.readCursor(cursor), limit = this.limit(request);
     const selector = querySelector(request);
-    // Validate each key at its own depth budget, without charging the selector
-    // envelope as another JSON level (the request validator does the same).
-    const selection = '{' + Object.keys(selector).sort().map(name => JSON.stringify(name) + ':' + canonicalValidated(selector[name])).join(',') + '}';
+    const selection = canonicalValidated(selector);
     let last;
     if (request.after !== undefined && request.after !== null) {
       let token;
@@ -238,9 +247,9 @@ class MemoryDatabase {
     let atSnapshot = this.states;
     if (snapshot !== this.sequence) {
       atSnapshot = new Map();
-      for (const [encoded, row] of this.historyEntries) {
-        if (row.sequence > snapshot) break;
-        atSnapshot.set(encoded, row);
+      for (const [encoded, versions] of this.versions) {
+        const end = partitionPoint(versions, row => row.sequence <= snapshot);
+        if (end) atSnapshot.set(encoded, versions[end - 1]);
       }
     }
     const remaining = [...atSnapshot.entries()].filter(([, row]) => (last === undefined || compareKeys(row.key, last) > 0)
@@ -255,6 +264,36 @@ class MemoryDatabase {
     const rows = this.history.slice(start, start + limit);
     const complete = this.history.length - start <= limit;
     return {rows, cursor: this.cursor(complete ? this.sequence : rows.at(-1).sequence), complete};
+  }
+  filteredChanges(request) {
+    const selector = querySelector(request);
+    if (!SELECTOR_FIELDS.some(field => Object.hasOwn(selector, field))) throw new ViewError('filtered_changes requires a key, range bounds, or prefix');
+    // Keep continuations bounded even for selectors near the request size limit.
+    const selection = sha256Hex(utf8.encode(canonicalValidated(selector)));
+    let cursor = request.since;
+    if (typeof cursor === 'string' && cursor.startsWith('[')) {
+      let token;
+      try { token = JSON.parse(cursor); } catch { throw new ViewError('Invalid filtered changes cursor'); }
+      if (!Array.isArray(token) || token.length !== 3 || token[0] !== CHANGES_FORMAT
+        || typeof token[1] !== 'string' || typeof token[2] !== 'string') throw new ViewError('Invalid filtered changes cursor');
+      if (token[2] !== selection) throw new ViewError('Filtered changes cursor belongs to a different selector');
+      cursor = token[1];
+    }
+    const since = this.readCursor(cursor, true), limit = this.limit(request);
+    const scanLimit = this.limit(request, 'scan_limit', 1024);
+    const exact = Object.hasOwn(selector, 'key');
+    const versions = exact ? this.versions.get(canonicalValidated(selector.key)) ?? [] : this.history;
+    const start = partitionPoint(versions, row => row.sequence <= since);
+    const rows = [];
+    let next = start;
+    while (next < versions.length && next - start < scanLimit && rows.length < limit) {
+      const row = versions[next++];
+      if (exact || queryMatches(row.key, selector)) rows.push(row);
+    }
+    // Nonmatches consume scan budget and advance the cursor, even on empty pages.
+    const complete = next === versions.length;
+    const sequence = complete ? this.sequence : versions[next - 1].sequence;
+    return {rows, cursor: JSON.stringify([CHANGES_FORMAT, this.cursor(sequence), selection]), complete, scanned: next - start};
   }
   stats() {
     return {documents: this.documents.length, sequence: this.sequence, cursor: this.cursor(), module_sha256: this.view.spec.sha256, descriptor: this.view.descriptor, checkpoints: Object.fromEntries(this.checkpoints), storage: 'memory', memory_bytes: this.view.exports.memory.buffer.byteLength};
@@ -276,6 +315,7 @@ class MemoryDatabase {
       case 'query': return this.page(request, 'query');
       case 'documents': return this.page(request, 'documents');
       case 'changes': return this.changes(request);
+      case 'filtered_changes': return this.filteredChanges(request);
       case 'stats': return this.stats();
       case 'replay': return this.replay();
       case 'export': return this.documents;

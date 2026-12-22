@@ -59,8 +59,15 @@ export function abiRequestJSON(request) {
     else finiteJSON(value);
   });
 }
+// Validate on both sides of the worker boundary so a cached older worker
+// cannot silently ignore a selector on the unfiltered changes operation.
+export const SELECTOR_FIELDS = Object.freeze(['key', 'start_key', 'end_key', 'prefix']);
+const CHANGE_OPTIONS = new Set(['op', 'id', 'since', 'limit']); // id belongs to the worker transport
+const FILTERED_CHANGE_OPTIONS = new Set([...CHANGE_OPTIONS, ...SELECTOR_FIELDS, 'inclusive_start', 'inclusive_end', 'scan_limit']);
 export function databaseRequestJSON(request) {
   jsonFields(request, (key, value) => {
+    if (request.op === 'changes' && !CHANGE_OPTIONS.has(key)) throw new ViewError(`Unsupported option ${key} for changes (use filtered_changes to select keys)`);
+    if (request.op === 'filtered_changes' && !FILTERED_CHANGE_OPTIONS.has(key)) throw new ViewError(`Unsupported option ${key} for filtered_changes`);
     if (key === 'documents') jsonElements(value, record => jsonFields(record, (_, child) => finiteJSON(child)));
     else if (key === 'request' && request.op === 'view') abiRequestJSON(value);
     else finiteJSON(value);

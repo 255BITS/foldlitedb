@@ -251,32 +251,41 @@ def commit_projection_suffix(
     ]
     entry = db._views[view_name]
     dirty_keys = entry.dirty_keys or set()
-    write_delta = bool(
-        entry.external_descriptor_matches
-        and entry.delta_count < 64
-        and len(dirty_keys) < len(entry.states)
-    )
-    keys_to_encode = sorted(dirty_keys) if write_delta else sorted(entry.states.keys())
-    groups = []
-    for canon_key in keys_to_encode:
-        k, s, fin, seq = db._finalize_view_group(view_name, canon_key)
-        groups.append({"key": k, "state": s, "result": fin, "sequence": seq})
-    payload: dict[str, Any] = {
-        "descriptor": entry.descriptor,
-        "checkpoint": checkpoint,
-        "groups": groups,
-    }
-    if write_delta:
-        payload["delta"] = True
-    records.append(
-        {
+    can_write_delta = bool(entry.external_descriptor_matches and len(dirty_keys) < len(entry.states))
+
+    def commit(write_delta: bool) -> None:
+        keys_to_encode = sorted(dirty_keys) if write_delta else sorted(entry.states.keys())
+        groups = []
+        for canon_key in keys_to_encode:
+            k, s, fin, seq = db._finalize_view_group(view_name, canon_key)
+            groups.append({"key": k, "state": s, "result": fin, "sequence": seq})
+        payload: dict[str, Any] = {
+            "descriptor": entry.descriptor,
+            "checkpoint": checkpoint,
+            "groups": groups,
+        }
+        if write_delta:
+            payload["delta"] = True
+        view_record = {
             "id": str(checkpoint),
             "source": f"_view:{view_name}",
             "position": checkpoint,
             "payload": payload,
         }
-    )
-    db._ingest_records(records, callbacks=False)
+        db._ingest_records([*records, view_record], callbacks=False)
+
+    # Write a full checkpoint after every 64 deltas to bound chain length.
+    write_delta = can_write_delta and entry.delta_count % 65 < 64
+    try:
+        commit(write_delta)
+    except DatabaseError as error:
+        # A projection can outgrow one log frame while its changes stay small.
+        # The frame was rejected before writing, and longer chains are valid,
+        # so keep extending this one and try to compact again 65 runs later.
+        if write_delta or not can_write_delta or "log frame limit" not in str(error):
+            raise
+        write_delta = True
+        commit(write_delta)
     entry.external_descriptor_matches = True
     entry.dirty_keys = set()
     entry.delta_count = (entry.delta_count + 1) if write_delta else 0

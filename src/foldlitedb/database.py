@@ -36,6 +36,7 @@ from .types import (
     DatabaseError,
     Document,
     DocumentConflict,
+    FilteredChangePage,
     GenerationMismatch,
     IngestResult,
     Row,
@@ -296,6 +297,14 @@ def _document(value):
 def _rows(values):
     return tuple(Row(value["key"], value["result"], value["state"], value["sequence"])
                  for value in values)
+
+
+def _selector_options(key, start_key, end_key, prefix, inclusive_start, inclusive_end):
+    options = {"inclusive_start": inclusive_start, "inclusive_end": inclusive_end}
+    for option, value in (("key", key), ("start_key", start_key), ("end_key", end_key), ("prefix", prefix)):
+        if value is not _MISSING:
+            options[option] = value
+    return options
 
 
 class Database:
@@ -780,13 +789,8 @@ class Database:
                 limit=limit, cursor=cursor, after=after,
             )
 
-        request = {"op": "query", "limit": limit,
-                   "inclusive_start": inclusive_start, "inclusive_end": inclusive_end}
-        if key is not _MISSING:
-            request["key"] = key
-        for option, value in (("start_key", start_key), ("end_key", end_key), ("prefix", prefix)):
-            if value is not _MISSING:
-                request[option] = value
+        request = _selector_options(key, start_key, end_key, prefix, inclusive_start, inclusive_end)
+        request.update(op="query", limit=limit)
         if cursor is not None:
             request["cursor"] = cursor
         if after is not None:
@@ -828,11 +832,29 @@ class Database:
                 return
             page = self.query(*args, limit=limit, cursor=page.cursor, after=page.after, **options)
 
-    def changes(self, *, since, limit=100) -> ChangePage:
+    def _read_changes(self, request):
         if self.view.is_callback:
             raise DatabaseError("Callback views do not expose a change feed; obtain a fresh query snapshot")
-        result = self._call({"op": "changes", "since": since, "limit": limit})
+        return self._call(request)
+
+    def changes(self, *, since, limit=100) -> ChangePage:
+        result = self._read_changes({"op": "changes", "since": since, "limit": limit})
         return ChangePage(_rows(result["rows"]), result["cursor"], result["complete"])
+
+    def filtered_changes(self, *, since, key=_MISSING, start_key=_MISSING, end_key=_MISSING, prefix=_MISSING,
+                         inclusive_start=True, inclusive_end=True, limit=100, scan_limit=1024) -> FilteredChangePage:
+        """Read changes for one exact key, a key range, or a string/array prefix.
+
+        Start at zero or an ordinary cursor, then pass the returned cursor
+        with the same selector. Both limits accept 1..1024. Exact keys scan
+        only their own versions. Range and prefix scans can return empty
+        pages before reaching the end, so advance until ``complete`` is true.
+        Callback views require a fresh query snapshot instead.
+        """
+        request = _selector_options(key, start_key, end_key, prefix, inclusive_start, inclusive_end)
+        request.update(op="filtered_changes", since=since, limit=limit, scan_limit=scan_limit)
+        result = self._read_changes(request)
+        return FilteredChangePage(_rows(result["rows"]), result["cursor"], result["complete"], result["scanned"])
 
     def documents(self, *, limit=100) -> Iterator[Document]:
         """Export resolved source records in ingestion order at a fixed snapshot."""

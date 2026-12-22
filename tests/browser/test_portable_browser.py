@@ -1,5 +1,6 @@
 """Real Chromium gate for portable view execution, native parity, and the demo."""
 from functools import partial
+import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -574,6 +575,14 @@ def test_semantic_key_order_and_range_prefix_pages_match_native(portable_page):
           }
           const convenience=await db.rows({...selection,limit:2});
           if(JSON.stringify(rows)!==JSON.stringify(convenience)) throw new Error('rows() differs from page iteration');
+          if (Object.keys(selection).length) {
+            // This fixture emits each key once, so its selected changes and
+            // snapshot contain the same rows in different orders.
+            const changes = await db.filteredChanges(0, selection);
+            const ordered = [...rows].sort((a, b) => a.sequence - b.sequence);
+            if (!changes.complete || JSON.stringify(changes.rows) !== JSON.stringify(ordered))
+              throw new Error('filteredChanges() differs from selected snapshot');
+          }
           selectionsRows.push(rows);
         }
         return {selectionsRows,sorted:[...fixture.keys].reverse().sort(compareKeys),replay:await db.replay()};
@@ -709,8 +718,12 @@ def test_browser_selector_depth_budget_is_per_key_and_matches_native(portable_pa
         const rows=[],errors=[];
         for(const field of fields) {
           rows.push((await db.query({[field]:key})).rows.map(row=>row.key));
-          try {await db.query({[field]:[key]});errors.push(false);}
-          catch(error) {errors.push(error instanceof DatabaseError && /nesting/.test(error.message));}
+          const changes = await db.filteredChanges(0, {[field]:key});
+          await db.filteredChanges(changes.cursor, {[field]:key});
+          for(const call of [() => db.query({[field]:[key]}), () => db.filteredChanges(0, {[field]:[key]})]) {
+            try {await call();errors.push(false);}
+            catch(error) {errors.push(error instanceof DatabaseError && /nesting/.test(error.message));}
+          }
         }
         return {rows,errors};
       } finally {db.close();}
@@ -1044,6 +1057,138 @@ def test_browser_overlay_staging_atomic_multi_batch_rollback(portable_page, tmp_
         assert result["finalRows"] == native._call({"op": "query", "limit": 100})["rows"]
 
 
+def test_browser_filtered_changes_seek_by_key_and_advance_over_nonmatches(portable_page):
+    result = portable_page.evaluate("""async () => {
+      const {BrowserDatabase} = await import('./portable/client.js');
+      const db = await BrowserDatabase.connect();
+      try {
+        await db.add({metric:'b',value:1});
+        const snapshot = await db.query({key:'b'});
+        await db.addMany(['a','ab','b','c'].map(metric => ({metric,value:2})));
+        await db.addMany(['b','c'].map(metric => ({metric,value:3})));
+        await db.add({ignored:true});
+        const all = await db.changes(snapshot.cursor, {limit:null});
+        const exact = await db.filteredChanges(snapshot.cursor, {key:'b',scan_limit:1});
+        const next = await db.filteredChanges(exact.cursor, {key:'b',inclusive_start:true,limit:1});
+        const missing = await db.filteredChanges(0, {key:'absent',scan_limit:1});
+        const empty = await db.filteredChanges(snapshot.cursor, {prefix:'b',scan_limit:2});
+        const first = await db.filteredChanges(empty.cursor, {prefix:'b',limit:1});
+        const last = await db.filteredChanges(first.cursor, {prefix:'b'});
+        const range = await db.filteredChanges(snapshot.cursor, {start_key:'ab',inclusive_start:false,end_key:'b'});
+        const idle = await db.filteredChanges(last.cursor, {prefix:'b'});
+        await db.add({metric:'b',value:4});
+        const resumed = await db.filteredChanges(idle.cursor, {prefix:'b'});
+        return {all,exact,next,missing,empty,first,last,range,idle,resumed};
+      } finally { db.close(); }
+    }""")
+    selected = [row for row in result["all"]["rows"] if row["key"] == "b"]
+    assert len(selected) == 2
+    for name, count in {"exact": 1, "next": 1, "missing": 0, "empty": 2, "first": 1, "last": 3, "range": 6, "idle": 0}.items():
+        page = result[name]
+        assert page["scanned"] == count
+        assert page["complete"] == (name not in {"exact", "empty", "first"})
+        if page["complete"]:
+            version, position, _selector = json.loads(page["cursor"])
+            assert version == "foldlite-changes-v1"
+            assert position == result["all"]["cursor"]
+    assert result["exact"]["rows"] == result["first"]["rows"] == selected[:1]
+    assert result["next"]["rows"] == result["last"]["rows"] == selected[1:]
+    assert result["range"]["rows"] == selected
+    assert result["empty"]["rows"] == result["missing"]["rows"] == result["idle"]["rows"] == []
+    assert result["resumed"]["scanned"] == 1
+    assert [row["key"] for row in result["resumed"]["rows"]] == ["b"]
+    assert result["resumed"]["rows"][0]["sequence"] > selected[-1]["sequence"]
+
+
+def test_browser_filtered_changes_default_scan_and_row_limits(portable_page):
+    result = portable_page.evaluate("""async () => {
+      const {BrowserDatabase} = await import('./portable/client.js');
+      const db = await BrowserDatabase.connect();
+      try {
+        await db.addMany(Array.from({length:1024}, (_,i) => ({metric:'a'+i,value:i})));
+        await db.add({metric:'z',value:1});
+        const rows = await db.filteredChanges(0, {prefix:'a'});
+        const scan = await db.filteredChanges(0, {prefix:'z'});
+        const next = await db.filteredChanges(scan.cursor, {prefix:'z'});
+        return {count:rows.rows.length,scan,next};
+      } finally { db.close(); }
+    }""")
+    assert result["count"] == 100
+    assert result["scan"]["scanned"] == 1024
+    assert not result["scan"]["rows"] and not result["scan"]["complete"]
+    assert result["next"]["complete"] and result["next"]["scanned"] == 1
+    assert result["next"]["rows"][0]["key"] == "z"
+
+
+def test_browser_filtered_change_cursors_fit_large_selectors(portable_page):
+    result = portable_page.evaluate("""async () => {
+      const {BrowserDatabase} = await import('./portable/client.js');
+      const db = await BrowserDatabase.connect();
+      try {
+        await db.addMany([{metric:'a', value:1}, {metric:'b', value:2}]);
+        const options = {end_key:'z'.repeat(2200000), limit:1};
+        const first = await db.filteredChanges(0, options);
+        const next = await db.filteredChanges(first.cursor, options);
+        const small = await db.filteredChanges(0, {key:{b:2,a:1}});
+        await db.filteredChanges(small.cursor, {key:{a:1,b:2}});
+        let tooLarge;
+        try { await db.filteredChanges(0, {key:'z'.repeat(4 * 1024 * 1024 - 100)}); }
+        catch (error) { tooLarge = error.message; }
+        return {first,next,small,tooLarge};
+      } finally { db.close(); }
+    }""")
+    assert len(result["first"]["cursor"]) < 256
+    assert not result["first"]["complete"] and result["next"]["complete"]
+    assert result["first"]["rows"][0]["key"] == "a"
+    assert result["next"]["rows"][0]["key"] == "b"
+    assert "4 MiB" in result["tooLarge"]
+    expected = b'{"inclusive_end":true,"inclusive_start":true,"key":{"a":1,"b":2}}'
+    assert json.loads(result["small"]["cursor"])[2] == hashlib.sha256(expected).hexdigest()
+
+
+def test_browser_changes_reject_unsupported_options_and_reused_selectors(portable_page):
+    result = portable_page.evaluate("""async () => {
+      const {BrowserDatabase} = await import('./portable/client.js');
+      const db = await BrowserDatabase.connect(), other = await BrowserDatabase.connect();
+      async function rejected(call) {
+        try { await call(); }
+        catch (error) { return {code:error.code, message:error.message}; }
+        throw new Error('Expected rejection');
+      }
+      try {
+        await db.add({metric:'a',value:1});
+        const {cursor} = await db.filteredChanges(0, {key:'a'});
+        const unsupported = [];
+        for (const options of [{key:'a'}, {prefix:'a'}, {start_key:null}, {end_key:1}, {scan_limit:1}, {id:'a'}, {typo:0}])
+          unsupported.push(await rejected(() => db.changes(0, options)));
+        // The worker must enforce the same rule for older clients.
+        unsupported.push(await rejected(() => db._call({op:'changes',key:'a'})));
+        unsupported.push(await rejected(() => db.filteredChanges(0, {key:'a',typo:0})));
+        const invalid = [];
+        for (const options of [{}, {key:'a',prefix:'a'}, {prefix:null}, {key:'a',scan_limit:null}, {key:'a',limit:null},
+            {key:'a',scan_limit:0}, {key:'a',scan_limit:1025}, {key:'a',limit:0}, {key:'a',limit:1025}])
+          invalid.push(await rejected(() => db.filteredChanges(0, options)));
+        const mismatch = await rejected(() => db.filteredChanges(cursor, {key:'b'}));
+        const changedFlag = await rejected(() => db.filteredChanges(cursor, {key:'a',inclusive_end:false}));
+        const malformed = await rejected(() => db.filteredChanges('[', {key:'a'}));
+        const expired = [
+          await rejected(() => db.changes(cursor)),
+          await rejected(() => db.query({cursor})),
+          await rejected(() => other.filteredChanges(cursor, {key:'a'})),
+        ];
+        return {unsupported,invalid,mismatch,changedFlag,malformed,expired};
+      } finally { db.close(); other.close(); }
+    }""")
+    assert all("Unsupported" in error["message"] for error in result["unsupported"])
+    assert "requires a key" in result["invalid"][0]["message"]
+    assert "different selector" in result["mismatch"]["message"]
+    assert "different selector" in result["changedFlag"]["message"]
+    assert "Invalid filtered changes cursor" in result["malformed"]["message"]
+    for error in [*result["unsupported"], *result["invalid"], result["mismatch"], result["changedFlag"], result["malformed"]]:
+        assert error["code"] == "DatabaseError"
+    assert all(error["code"] == "CursorExpired" for error in result["expired"])
+
+
 def test_browser_split_change_cursor_cannot_expose_partial_snapshot(portable_page):
     result = portable_page.evaluate("""async () => {
       const {BrowserDatabase} = await import('./portable/client.js');
@@ -1060,9 +1205,10 @@ def test_browser_split_change_cursor_cannot_expose_partial_snapshot(portable_pag
         const filtered = (await db.stats()).cursor;
         await db.add({metric:'c',value:1});
         const end = await db.changes(split.cursor, {limit:1});
+        const selected = await db.filteredChanges(split.cursor, {key:'b'});
         const snapshot = await db.query({cursor:end.cursor});
         const documents = await db.request({op:'documents', cursor:filtered});
-        return {failures, split, end, snapshot, documents};
+        return {failures, split, end, selected, snapshot, documents};
       } finally { db.close(); }
     }""")
     assert len(result["failures"]) == 2
@@ -1072,6 +1218,7 @@ def test_browser_split_change_cursor_cannot_expose_partial_snapshot(portable_pag
     assert not result["split"]["complete"]
     assert not result["end"]["complete"]
     assert result["end"]["rows"][0]["key"] == "b"
+    assert result["selected"]["rows"] == result["end"]["rows"]
     assert [row["key"] for row in result["snapshot"]["rows"]] == ["a", "b"]
     assert len(result["documents"]["documents"]) == 3
 

@@ -1,0 +1,13 @@
+{
+  "abi": 1,
+  "module": "trace_view.wasm",
+  "sha256": "9477f3f24c18eb83a44cc516876969c900667c6ef6069fbeaee1b2e8fcd4b52a",
+  "descriptor": {
+    "abi": 1,
+    "name": "trace",
+    "version": "1",
+    "state_version": "1",
+    "mergeable": false,
+    "reduce_groups": true
+  }
+}
