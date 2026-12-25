@@ -1,7 +1,7 @@
 {
   "abi": 1,
   "module": "documents.wasm",
-  "sha256": "c033f57e9e7ac3edbcad502b6522be0c3c9769f83aadf2311e68e414ca4a9109",
+  "sha256": "162032ca49ba27917795fdad0d7bf97c947c5e9233e5ca2f96b1e7bfc36225b7",
   "descriptor": {
     "abi": 1,
     "name": "documents",

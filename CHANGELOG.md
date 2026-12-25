@@ -14,15 +14,15 @@ the 0.2.0 release also includes a receipt for its tested distributions.
   and saved change cursors expire. Refresh consumers from a new snapshot. Custom
   modules whose bytes are unchanged keep their checkpoints and cursors.
 - Update browser host and module assets together.
-- Recreate persisted `foldlitedb.reducers.bootstrap` values,
-  which name the bundled reducer's digest. `RustReducer` projections are
-  unaffected.
+- Recreate persisted `foldlitedb.reducers.bootstrap` values, which name the
+  bundled reducer's digest. `RustReducer` projections are unaffected.
 
 ### Maintenance
 
 - Update sha2 to 0.11, PyO3 to 0.30, serde, uuid, ryu-js and transitive native
   crates. The bundled reducer is rebuilt with the existing Rust 1.90.0 toolchain.
-- Compile the bundled views with AssemblyScript 0.28.21 and json-as 1.6.3.
+- Compile the bundled views with AssemblyScript 0.28.21 and json-as 2.1.0,
+  which is licensed under MPL-2.0. Each module grows by about 50 KB.
 
 ## [0.7.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.7.0) — 2026-12-22
 

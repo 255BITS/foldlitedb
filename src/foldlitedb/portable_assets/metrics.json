@@ -1,7 +1,7 @@
 {
   "abi": 1,
   "module": "metrics.wasm",
-  "sha256": "0e476ff23ce12f471e70fe1e05f495d445ec194ce9020a61e3213b82e7a8ab37",
+  "sha256": "dd19d7778e5d5373da306056508792c3ce49e17b00e06aa671cbccd8b1b43d2e",
   "descriptor": {
     "abi": 1,
     "name": "metrics",
