@@ -5,6 +5,14 @@ Release dates below are UTC publication dates. See the
 before moving existing databases to 0.7.0. Each version links its GitHub release;
 the 0.2.0 release also includes a receipt for its tested distributions.
 
+## Unreleased
+
+### Maintenance
+
+- Update uuid, ryu-js and transitive native crates, and compile the bundled views
+  with AssemblyScript 0.28.21. The bundled Wasm modules and their digests are
+  unchanged, so checkpoints and cursors stay valid.
+
 ## [0.7.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.7.0) — 2026-12-22
 
 ### Upgrading
