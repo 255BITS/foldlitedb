@@ -314,7 +314,7 @@ the following terms:
   Copyright (c) Arm Limited
   The MIT License (https://opensource.org/licenses/MIT)
 
-json-as 1.6.2
+json-as 1.6.3
 Source: npm json-as/LICENSE
 ------------------------------------------------------------------------
 MIT License
