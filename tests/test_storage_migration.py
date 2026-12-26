@@ -6,7 +6,7 @@ import zlib
 
 import pytest
 
-from foldlitedb import Database, DatabaseError
+from foldlitedb import Database, DatabaseError, OrderedFold, View
 
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "legacy_log_v1.json").read_text())
@@ -58,3 +58,22 @@ def test_batch_admitted_at_the_request_limit_by_060_replays_without_its_cache(tm
     assert path.read_bytes() == log
     Database.migrate(path, tmp_path / "copy.fold")
     assert (tmp_path / "copy.fold").stat().st_size == len(log)
+
+
+@pytest.mark.parametrize("limit", ["fuel", "memory"])
+@pytest.mark.parametrize("view", [
+    lambda: View.bundled("metrics"),
+    lambda: View.bundled("catalogue"),
+    lambda: View("items", map=lambda document: [("n", len(document.payload["pad"]))],
+                 reducer=OrderedFold(0, lambda state, value: state + value, version="1")),
+], ids=["metrics", "catalogue", "callback"])
+def test_document_admitted_at_a_guest_limit_by_070_replays_with_the_bundled_views(tmp_path, view, limit):
+    """Rebuilt view modules may not need more fuel or memory for an acknowledged document."""
+    fixture = json.loads((Path(__file__).with_name("fixtures") / "guest_limit_logs_070.json").read_text())[limit]
+    log = zlib.decompress(base64.b64decode(fixture["zlib_base64"]))
+    path = tmp_path / "released.fold"
+    path.write_bytes(log)
+    with Database(path, view()) as database:
+        assert len(list(database.rows())) == 1
+        assert len(database.get("x", source="s").payload["pad"]) == fixture["items"]
+    assert path.read_bytes() == log

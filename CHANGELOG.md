@@ -7,11 +7,18 @@ the 0.2.0 release also includes a receipt for its tested distributions.
 
 ## Unreleased
 
+### Upgrading
+
+- Logs are unchanged. The bundled reducer was rebuilt, so its digest changed.
+  Recreate persisted `foldlitedb.reducers.bootstrap` values, which name it.
+- Views and external projections that use `RustReducer` are recomputed once from
+  their documents. Their results do not change.
+
 ### Maintenance
 
-- Update uuid, ryu-js and transitive native crates, and compile the bundled views
-  with AssemblyScript 0.28.21. The bundled Wasm modules and their digests are
-  unchanged, so checkpoints and cursors stay valid.
+- Update sha2 to 0.11, PyO3 to 0.30, serde, uuid, ryu-js and transitive native
+  crates, and compile the bundled views with AssemblyScript 0.28.21. The bundled
+  reducer is rebuilt with the existing Rust 1.90.0 toolchain.
 
 ## [0.7.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.7.0) — 2026-12-22
 

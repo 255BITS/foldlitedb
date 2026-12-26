@@ -1,6 +1,8 @@
 //! Embedded wasmi-backed execution of ABI-v1 reducer kernels.
-use crate::wasm::{compile_module, new_store};
-use sha2::{Digest, Sha256};
+use crate::{
+    sha256_hex,
+    wasm::{compile_module, new_store},
+};
 use wasmi::{Instance, Store, StoreLimits};
 
 const STARTUP_FUEL: u64 = 50_000_000;
@@ -21,7 +23,7 @@ impl ReducerInstance {
             module_bytes,
             "Wasm module must not import host functions or memory",
         )?;
-        let module_sha256 = format!("{:x}", Sha256::digest(module_bytes));
+        let module_sha256 = sha256_hex(module_bytes);
 
         let mut store = new_store(&engine, STARTUP_FUEL)?;
 
