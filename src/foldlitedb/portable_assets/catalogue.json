@@ -1,7 +1,7 @@
 {
   "abi": 1,
   "module": "catalogue.wasm",
-  "sha256": "453dd57a9a95557ae30e74c34aec53f00d8511e99b54919c86f88cd8959caa0e",
+  "sha256": "801fb99b6de6cc1c15cdede7904958bbbd167c81201d9ecf10b6a3a56eaad0c1",
   "descriptor": {
     "abi": 1,
     "name": "catalogue",

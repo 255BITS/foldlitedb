@@ -12,7 +12,7 @@
   },
   "devDependencies": {
     "assemblyscript": "0.28.21",
-    "json-as": "2.1.0"
+    "json-as": "1.6.2"
   },
   "engines": {
     "node": "^22.24.0 || ^24.24.0 || >=26.15.0"

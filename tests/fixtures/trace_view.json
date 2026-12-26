@@ -1,7 +1,7 @@
 {
   "abi": 1,
   "module": "trace_view.wasm",
-  "sha256": "8e675e7607e1c42b0062399335721301460803385552f62daeffdb18b109ea93",
+  "sha256": "9477f3f24c18eb83a44cc516876969c900667c6ef6069fbeaee1b2e8fcd4b52a",
   "descriptor": {
     "abi": 1,
     "name": "trace",
