@@ -268,6 +268,16 @@ future work. JSON numbers use IEEE-754 double precision; integers a double
 cannot represent exactly are rejected, so use strings for exact
 arbitrary-precision identifiers.
 
+## Integration help
+
+For bugs, [open a GitHub issue](https://github.com/255BITS/foldlitedb/issues)
+with a small reproducible example.
+
+For paid integration help, [contact 255labs](https://255labs.xyz/consulting/startups/api-development-and-integration.html?project=foldlitedb#contact).
+For example, we can help you map webhook events to stable document IDs so
+retries count only once, then test that rebuilding a live view gives the same
+totals.
+
 ## Development and documentation
 
 ```sh
