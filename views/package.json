@@ -11,7 +11,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
-    "assemblyscript": "0.28.20",
+    "assemblyscript": "0.28.21",
     "json-as": "1.6.2"
   },
   "engines": {
