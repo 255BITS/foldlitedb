@@ -9,9 +9,10 @@ the 0.2.0 release also includes a receipt for its tested distributions.
 
 ### Upgrading
 
-- Logs are unchanged. Recreate persisted `foldlitedb.reducers.bootstrap` values,
-  which name the bundled reducer's digest. `RustReducer` projections are
-  unaffected.
+- Logs are unchanged. The bundled reducer was rebuilt, so its digest changed.
+  Recreate persisted `foldlitedb.reducers.bootstrap` values, which name it.
+- Views and external projections that use `RustReducer` are recomputed once from
+  their documents. Their results do not change.
 
 ### Maintenance
 
