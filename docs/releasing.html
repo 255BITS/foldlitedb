@@ -20,6 +20,19 @@
 <p>When storage or API behavior changes, update the <a href="upgrading.html">upgrade guide</a> with executable migration examples, compatibility changes, verification, and rollback expectations. Link that guide from the release notes. The same changelog is linked from the repository and website; do not maintain a separate copy of its history.</p>
 
 <h2 id="checks">Release checks</h2>
+<p>For the upgrade after 0.7.0, keep the dependency-only revision
+<a href="https://github.com/255BITS/foldlitedb/commit/b0929c47e73bf7950368462c623466764a09434a"><code>b0929c4</code></a>
+separate from the numeric reducer rebuild. A release PR tracking <code>develop</code>
+also picks up later merges. Check the exact revision and diff before approval.
+If shipping the dependency-only update first, prepare it from that revision and
+confirm the four bundled Wasm files still match 0.7.0. For the reducer upgrade,
+prepare a distinct new version, test the <a href="upgrading.html#reducer-bootstrap">bootstrap replay</a>
+and include its migration and rollback instructions in the release notes.</p>
+<p>Pull requests to <code>develop</code> that update the Rust lockfile, Cargo manifests,
+Python bindings, packaging metadata, bundled numeric reducer or wheel workflow
+run <code>wheels.yml</code> on the proposed merge commit. Verify all five wheel jobs,
+the source rebuild and the distribution checks on that revision. These checks
+do not publish packages or the website.</p>
 <p><code>release.yml</code> runs on pushes to <code>master</code> and when a GitHub release is published. Branch runs skip the build and upload if PyPI already has files for the version in <code>pyproject.toml</code>. A GitHub release must use a matching <code>v</code> tag. Both paths check that the Python module, all three Rust crates, and the AssemblyScript view package declare that same version. Every build checks out the resolved source commit.</p>
 <p>The reusable <code>wheels.yml</code> workflow runs the Rust tests, AssemblyScript checks, reproducible reducer Wasm verification, Python and browser tests, replay smoke, and documentation examples. It builds and tests CPython 3.11+ stable ABI wheels for Linux x86-64 and ARM64, macOS Intel and Apple Silicon, and Windows x86-64. It also rebuilds a wheel from the source archive and tests that installed package outside the checkout.</p>
 <p>After every check succeeds, Twine validates the metadata and README. The workflow saves the tested source archive and five wheels as <code>python-package-distributions</code>. The publishing job downloads those exact artifacts and uploads them without rebuilding. Manually running <code>wheels.yml</code> performs the checks and builds without publishing.</p>

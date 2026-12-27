@@ -3,11 +3,11 @@
 use crate::{
     json::{bounded_limit, page_limit},
     query::Selector,
+    sha256_hex,
     state::{version_key, version_value_with_key, Version},
     Engine, EngineError, TypedResult, MAX_PAGE,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 const FORMAT: &str = "foldlite-changes-v1";
 
@@ -46,7 +46,7 @@ impl ChangeSelector {
         // Keep continuations small even when the original selector approached
         // the browser transport limit. The digest binds options, not identity.
         let selector = Selector::parse(request)?;
-        let digest = format!("{:x}", Sha256::digest(selector.canonical()));
+        let digest = sha256_hex(selector.canonical());
         Ok(Some(Self { selector, digest }))
     }
 }

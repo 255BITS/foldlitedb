@@ -6,7 +6,7 @@ dependencies are included for provenance. Upstream texts are reproduced
 with LF line endings. Foldlite DB's own MIT license ships separately.
 
 
-=== itoa 1.0.18 (MIT OR Apache-2.0) ===
+=== itoa 1.0.19 (MIT OR Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -216,7 +216,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-=== memchr 2.8.3 (Unlicense OR MIT) ===
+=== memchr 2.8.4 (Unlicense OR MIT) ===
 
 
 COPYING
@@ -671,7 +671,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-=== serde 1.0.228 (MIT OR Apache-2.0) ===
+=== serde 1.0.230 (MIT OR Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -881,7 +881,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-=== serde_core 1.0.228 (MIT OR Apache-2.0) ===
+=== serde_core 1.0.230 (MIT OR Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -1091,7 +1091,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-=== serde_derive 1.0.228 (MIT OR Apache-2.0) ===
+=== serde_derive 1.0.230 (MIT OR Apache-2.0) ===
 
 
 LICENSE-APACHE
@@ -1511,7 +1511,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-=== syn 2.0.119 (MIT OR Apache-2.0) ===
+=== syn 3.0.10 (MIT OR Apache-2.0) ===
 
 
 LICENSE-APACHE
