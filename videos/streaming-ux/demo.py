@@ -16,9 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from foldlitedb import View, __version__, portable_assets
+
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-ASSETS = ROOT / "src/foldlitedb/portable_assets"
+# Serve the worker and the module from the same installed distribution used
+# for native verification, even when this checkout is on another version.
+ASSETS = portable_assets()
 INITIAL = 7
 PAYLOADS = [
     ("latency", 42),
@@ -85,7 +88,14 @@ class Handler(BaseHTTPRequestHandler):
             )
         if parsed.path.startswith("/portable/"):
             name = parsed.path.removeprefix("/portable/")
-            if "/" in name or name not in {p.name for p in ASSETS.iterdir()}:
+            if name not in {
+                "client.js",
+                "worker.js",
+                "host.js",
+                "errors.js",
+                "metrics.wasm",
+                "metrics.json",
+            }:
                 return self.send_error(404)
             mime = (
                 "application/wasm"
@@ -111,7 +121,9 @@ class Handler(BaseHTTPRequestHandler):
             # One consistent document prefix and its application watermark.
             with self.server.condition:
                 end = self.server.published
-            return self.respond({"documents": DOCUMENTS[:end], "cursor": end})
+            return self.respond(
+                {"documents": DOCUMENTS[:end], "cursor": end, "total": len(DOCUMENTS)}
+            )
         if parsed.path != "/events":
             return self.send_error(404)
         try:
@@ -162,12 +174,12 @@ def normalized(rows):
     )
 
 
-def verify_native(browser_rows):
-    from foldlitedb import CursorExpired, Database, Document, View
+def verify_native(browser_rows, browser_digest):
+    from foldlitedb import CursorExpired, Database, Document
 
-    # Use exactly the module bytes served to Chromium. Install this checkout in
-    # the recording environment to exercise its matching native engine.
-    view = View((ASSETS / "metrics.wasm").read_bytes())
+    view = View.bundled("metrics")
+    if view.sha256 != browser_digest:
+        raise ValueError("Browser replay and native metrics module digests differ")
     documents = [
         Document(d["id"], d["payload"], d["position"], d["source"]) for d in DOCUMENTS
     ]
@@ -209,6 +221,8 @@ def verify_native(browser_rows):
                 raise AssertionError("Reconstruction must expire the previous cursor")
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
     return {
+        "foldlitedb_version": __version__,
+        "module_sha256": view.sha256,
         "native_browser_parity": True,
         "named_retry_noop": True,
         "cache_reconstruction": True,
@@ -226,15 +240,24 @@ def capture(server, output):
     errors = []
     stages = []
     with sync_playwright() as p:
-        # Reuse a locally installed Chromium; install through Playwright if absent.
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(
             viewport={"width": 1440, "height": 540}, device_scale_factor=1.5
         )
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(f"http://127.0.0.1:{server.server_port}/")
-        page.wait_for_function("window.demo?.ready === true")
+        page.wait_for_function(
+            "window.demo?.ready || document.querySelector('#error').textContent"
+        )
+        assert not page.locator("#error").inner_text(), page.locator(
+            "#error"
+        ).inner_text()
         page.evaluate("document.fonts.ready")
+
+        def publish():
+            with page.expect_response("**/publish") as response:
+                page.click("#publish")
+            assert response.value.ok
 
         def shot(label, cursor):
             page.wait_for_function("n => window.demo.cursor === n", arg=cursor)
@@ -246,42 +269,81 @@ def capture(server, output):
             page.screenshot(path=str(output / name))
             stages.append({"file": name, "label": label, "cursor": cursor})
 
-        shot("Bootstrap: a consistent prefix of 7 observations", INITIAL)
+        page.wait_for_function(
+            "document.querySelector('#status').textContent.includes('LIVE')"
+        )
+        shot("The initial snapshot covers 7 observations", INITIAL)
         checkout = page.locator('[data-key="checkout"] .mean').inner_text()
-        page.request.post(f"http://127.0.0.1:{server.server_port}/publish")
-        shot("Latency changes to 19.5 ms; checkout stays at 100 ms", 8)
+        assert checkout == "100"
+        assert page.locator('[data-key="latency"] .mean').inner_text() == "20"
+        publish()
+        shot("Latency changes to 19.5 ms while checkout stays at 100 ms", 8)
         assert page.locator('[data-key="latency"] .mean').inner_text() == "19.5"
         assert page.locator('[data-key="checkout"] .mean').inner_text() == checkout
-        page.request.post(f"http://127.0.0.1:{server.server_port}/publish")
+        publish()
         shot("A checkout observation updates only its keyed row", 9)
+        assert page.locator('[data-key="checkout"] .mean').inner_text() == "80"
+        assert page.locator('[data-key="latency"] .mean').inner_text() == "19.5"
         page.click("#connection")
-        page.wait_for_function("window.demo.paused")
-        shot("Connection paused; the page retains its current state", 9)
+        page.wait_for_function(
+            "document.querySelector('#status').textContent.includes('DISCONNECTED')"
+        )
+        shot("The page keeps its current state while disconnected", 9)
         for _ in range(3):
-            page.request.post(f"http://127.0.0.1:{server.server_port}/publish")
+            publish()
+        page.wait_for_function(
+            "document.querySelector('#activity').textContent.startsWith('3 new')"
+        )
         shot("Three more facts arrive while the browser is disconnected", 9)
+        assert server.published == 12
         assert page.evaluate("window.demo.cursor") == 9
         page.click("#connection")
         shot("Reconnect after cursor 9 and apply the missing observations", 12)
-        page.request.post(f"http://127.0.0.1:{server.server_port}/publish")
-        shot("Back on the live tail; no page reload", 13)
+        assert page.locator('[data-key="latency"] .mean').inner_text() == "16"
+        assert page.locator('[data-key="worker"] .mean').inner_text() == "60"
+        publish()
+        shot("Live updates resume without a page reload", 13)
+        assert page.locator("#publish").is_disabled()
         browser_rows = page.evaluate("window.demo.db.rows()")
+        old_cursor = page.evaluate(
+            "window.demo.db.query().then(snapshot => snapshot.cursor)"
+        )
         replay = page.evaluate("window.demo.db.replay()")
         assert replay["equivalent"] is True
+        assert replay["documents"] == len(DOCUMENTS)
+        for width in (390, 768, 1024):
+            page.set_viewport_size({"width": width, "height": 850})
+            assert page.evaluate(
+                "document.documentElement.scrollWidth <= innerWidth"
+            ), width
+        # Reload must start from the current prefix and show the exhausted fixture.
+        page.reload()
+        page.wait_for_function("window.demo?.ready && window.demo.cursor === 13")
+        assert page.locator("#publish").is_disabled()
+        # Reload ingests a single batch in a new worker. Batch sequence numbers
+        # and view cursors change, even when the full key states are identical.
+        snapshot = page.evaluate("window.demo.db.query()")
+        assert snapshot["cursor"] != old_cursor
+        assert normalized(snapshot["rows"]) == normalized(browser_rows)
+        exported = page.evaluate("window.demo.db.export()")
+        assert [
+            {key: doc[key] for key in DOCUMENTS[0]} for doc in exported
+        ] == DOCUMENTS
+        assert not page.locator("#error").inner_text()
         assert not errors, errors
         browser.close()
-    report = verify_native(browser_rows)
+    report = verify_native(browser_rows, replay["module_sha256"])
     report.update(
         {
             "browser_replay_equivalent": True,
+            "reloaded_snapshot_equivalent": True,
             "page_errors": errors,
             "stages": stages,
-            "module_sha256": hashlib.sha256(
-                (ASSETS / "metrics.wasm").read_bytes()
-            ).hexdigest(),
         }
     )
-    (output / "verification.json").write_text(json.dumps(report, indent=2) + "\n")
+    (output / "verification.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
     print(json.dumps(report, indent=2))
 
 

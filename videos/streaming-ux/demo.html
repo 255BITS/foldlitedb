@@ -180,14 +180,42 @@
     #error {
       color: #ff9b9b;
     }
+    button:disabled {
+      opacity: 0.7;
+      cursor: default;
+    }
+    @media (max-width: 960px) {
+      header, .right, .top, .bottom {
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      header {
+        height: auto;
+        padding: 16px;
+      }
+      .right, #activity {
+        margin-left: 0;
+      }
+      main {
+        padding: 22px 16px;
+      }
+      .grid {
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .card.changed {
+        animation: none;
+      }
+    }
   </style>
   <header>
     <div class="brand">foldlite<span style="color: #54e4c4">db</span></div>
     <span class="tag">/ LIVE OPERATIONS</span>
     <div class="right">
       <span id="status" role="status">● CONNECTING</span
-      ><button id="publish">New observation</button
-      ><button id="connection">Pause connection</button>
+      ><button id="publish" disabled>New observation</button
+      ><button id="connection" disabled>Pause connection</button>
     </div>
   </header>
   <main>
@@ -221,7 +249,19 @@
     let source,
       viewCursor,
       applied = Promise.resolve(),
-      reconnectTimer;
+      reconnectTimer,
+      total;
+    const publish = document.querySelector("#publish");
+    const connection = document.querySelector("#connection");
+    function showRemaining(published) {
+      publish.disabled = published >= total;
+      publish.textContent = publish.disabled ? "All observations sent" : "New observation";
+      if (demo.paused && published > demo.cursor) {
+        const pending = published - demo.cursor;
+        document.querySelector("#activity").textContent =
+          `${pending} new observation${pending === 1 ? "" : "s"} waiting on the server`;
+      }
+    }
     const units = { latency: "ms", checkout: "ms", worker: "%" };
     const names = {
       latency: "Request latency",
@@ -265,18 +305,24 @@
     }
     function failed(error) {
       source?.close();
+      demo.ready = false;
       demo.paused = true;
+      connection.disabled = true;
+      publish.disabled = true;
       clearTimeout(reconnectTimer);
-      document.querySelector("#error").textContent = error.message;
+      document.querySelector("#error").textContent = `${error.message}. Reload to fetch a new snapshot.`;
       document.querySelector("#status").textContent = "● ERROR";
     }
     function connect() {
       source?.close();
-      source = new EventSource(`/events?after=${demo.cursor}`);
-      source.onopen = () => {
+      const stream = new EventSource(`/events?after=${demo.cursor}`);
+      source = stream;
+      stream.onopen = () => {
+        if (stream !== source || demo.paused) return;
         document.querySelector("#status").textContent = "● LIVE";
       };
-      source.addEventListener("frame", (event) => {
+      stream.addEventListener("frame", (event) => {
+        if (stream !== source || demo.paused) return;
         applied = applied
           .then(async () => {
             const frame = JSON.parse(event.data);
@@ -298,32 +344,48 @@
           })
           .catch(failed);
       });
-      source.onerror = () => {
-        source.close();
-        if (!demo.paused) {
+      stream.onerror = () => {
+        stream.close();
+        if (stream !== source) return;
+        if (!demo.paused && demo.ready) {
           document.querySelector("#status").textContent = "● RECONNECTING";
           reconnectTimer = setTimeout(connect, 1000);
         }
       };
     }
-    document.querySelector("#connection").onclick = async () => {
+    connection.onclick = async () => {
       if (!demo.ready) return;
       demo.paused = !demo.paused;
       document.body.classList.toggle("paused", demo.paused);
-      document.querySelector("#connection").textContent = demo.paused
+      connection.textContent = demo.paused
         ? "Reconnect"
         : "Pause connection";
       if (demo.paused) {
         clearTimeout(reconnectTimer);
         source?.close();
+        connection.disabled = true;
         await applied;
+        if (!demo.ready) return;
+        connection.disabled = false;
         document.querySelector("#status").textContent = "● DISCONNECTED";
         document.querySelector("#activity").textContent =
           "Current view retained · new facts wait on the server";
-      } else connect();
+      } else {
+        document.querySelector("#status").textContent = "● CONNECTING";
+        document.querySelector("#activity").textContent = "Following new observations";
+        connect();
+      }
     };
-    document.querySelector("#publish").onclick = () =>
-      fetch("/publish", { method: "POST" });
+    publish.onclick = async () => {
+      publish.disabled = true;
+      try {
+        const response = await fetch("/publish", { method: "POST" });
+        if (!response.ok) throw new Error("Could not publish observation");
+        showRemaining((await response.json()).published);
+      } catch (error) {
+        failed(error);
+      }
+    };
     try {
       demo.db = await BrowserDatabase.connect({
         base: "/portable/",
@@ -343,6 +405,9 @@
       }
       viewCursor = snapshot.cursor;
       demo.cursor = bootstrap.cursor;
+      total = bootstrap.total;
+      showRemaining(demo.cursor);
+      connection.disabled = false;
       cursorLabel();
       document.querySelector("#activity").textContent =
         "Consistent snapshot applied · following new observations";

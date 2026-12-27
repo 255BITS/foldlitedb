@@ -2,6 +2,10 @@
 
 **Immutable documents. Rebuildable live views. Rust and WebAssembly.**
 
+[Watch the narrated walkthrough or run the streaming demo](videos/streaming-ux/README.md).
+Follow a latency update from an appended document to a browser worker, then
+pause the connection and watch the page catch up from its saved cursor.
+
 Foldlite DB is a CouchDB-inspired map/reduce engine built around a simple rule:
 keep immutable documents, derive everything else. The Rust engine appends accepted
 document batches to a durable log. Indexes, source checkpoints, group states, and
@@ -13,10 +17,6 @@ Write a view in AssemblyScript and compile it to WebAssembly. The same module
 maps and reduces documents in Rust or entirely in a browser worker. Try the
 [browser playground](https://255bits.github.io/foldlitedb/playground.html) or read
 the [view authoring guide](docs/portable.html).
-
-[Watch the engineering walkthrough](videos/streaming-ux/README.md): a narrated
-map/reduce refresher, streaming web UX demo, and a look at cursors, replay, and
-portable Wasm views. The video includes editable source and a runnable SSE demo.
 
 ## Install
 
