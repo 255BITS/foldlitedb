@@ -1,6 +1,17 @@
 name: Native Python wheels
 
 on:
+  # Exercise the same five abi3 targets and source rebuild before native
+  # upgrades reach develop. Only release.yml has a publishing job.
+  pull_request:
+    branches: [develop]
+    paths:
+      - '.github/workflows/wheels.yml'
+      - 'native/Cargo.lock'
+      - 'native/**/Cargo.toml'
+      - 'native/python/**'
+      - 'pyproject.toml'
+      - 'src/foldlitedb/reducers/assets/reducer.wasm'
   workflow_dispatch:
   workflow_call:
     inputs:
