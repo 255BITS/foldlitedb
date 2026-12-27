@@ -2,6 +2,10 @@
 
 **Immutable documents. Rebuildable live views. Rust and WebAssembly.**
 
+[Watch the narrated walkthrough or run the streaming demo](videos/streaming-ux/README.md).
+Follow a latency update from an appended document to a browser worker, then
+pause the connection and watch the page catch up from its saved cursor.
+
 Foldlite DB is a CouchDB-inspired map/reduce engine built around a simple rule:
 keep immutable documents, derive everything else. The Rust engine appends accepted
 document batches to a durable log. Indexes, source checkpoints, group states, and
