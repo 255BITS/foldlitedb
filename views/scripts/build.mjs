@@ -10,8 +10,8 @@ await mkdir(resolve(root, '.build'), { recursive: true });
 await mkdir(destination, { recursive: true });
 
 const noticeFiles = [
-  ['AssemblyScript 0.28.20 runtime and standard library', 'assemblyscript/LICENSE'],
-  ['AssemblyScript 0.28.20 upstream attribution notice', 'assemblyscript/NOTICE'],
+  ['AssemblyScript 0.28.21 runtime and standard library', 'assemblyscript/LICENSE'],
+  ['AssemblyScript 0.28.21 upstream attribution notice', 'assemblyscript/NOTICE'],
   ['json-as 1.6.2', 'json-as/LICENSE'],
   ['xjb-as 0.1.0 float formatting', 'xjb-as/LICENSE'],
   ['xjb-as 0.1.0 additional Apache-2.0 terms', 'xjb-as/LICENSE.Apache-2.0'],

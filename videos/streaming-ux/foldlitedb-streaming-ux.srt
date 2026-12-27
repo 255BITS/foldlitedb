@@ -1,0 +1,300 @@
+1
+00:00:00,650 --> 00:00:03,402
+A dashboard should feel like a live instrument.
+
+2
+00:00:03,522 --> 00:00:09,385
+A new observation arrives, the right number changes, and the person using it keeps their
+place.
+
+3
+00:00:09,505 --> 00:00:17,817
+Foldlite D B gives you the building blocks for that experience: immutable documents,
+incrementally maintained views, and cursor based updates.
+
+4
+00:00:17,937 --> 00:00:22,674
+Let's look at the engineering underneath, starting with a quick map reduce refresher.
+
+5
+00:00:24,244 --> 00:00:27,356
+Think of each document as an observation you keep.
+
+6
+00:00:27,476 --> 00:00:35,440
+The native Rust engine validates a batch, computes its view changes, then appends and
+syncs the complete batch before acknowledging it.
+
+7
+00:00:35,560 --> 00:00:36,977
+Documents are immutable.
+
+8
+00:00:37,097 --> 00:00:40,765
+Indexes, reduced state, and change history are derived.
+
+9
+00:00:40,885 --> 00:00:48,095
+That separation is useful: the facts outlive any particular interpretation, and a broken
+cache can be reconstructed.
+
+10
+00:00:49,665 --> 00:00:54,297
+Map turns a document into zero or more key and value contributions.
+
+11
+00:00:54,417 --> 00:01:00,222
+Three latency observations emit the same key with values forty two, twelve, and six.
+
+12
+00:01:00,342 --> 00:01:03,524
+The host groups those contributions by key.
+
+13
+00:01:03,644 --> 00:01:10,900
+Reduce folds them into explicit state: count three, sum sixty, minimum six, maximum forty
+two.
+
+14
+00:01:11,020 --> 00:01:15,559
+Finalize derives the public result, including a mean of twenty.
+
+15
+00:01:15,679 --> 00:01:17,479
+That's the bundled metrics view.
+
+16
+00:01:19,049 --> 00:01:22,543
+Now another latency observation arrives: eighteen.
+
+17
+00:01:22,663 --> 00:01:28,759
+The engine maps the new document and adds its contribution to the existing latency state.
+
+18
+00:01:28,879 --> 00:01:34,370
+Count becomes four, sum becomes seventy eight, and the mean becomes nineteen point five.
+
+19
+00:01:34,490 --> 00:01:37,300
+The unrelated checkout group keeps its result.
+
+20
+00:01:37,420 --> 00:01:44,072
+You're maintaining an answer as observations arrive, without replaying all previous
+observations for every update.
+
+21
+00:01:45,642 --> 00:01:50,971
+For a portable view on the native engine, start with a snapshot and keep its cursor.
+
+22
+00:01:51,091 --> 00:01:56,966
+Drain all snapshot pages against that same snapshot, then ask for changes after the
+cursor.
+
+23
+00:01:57,086 --> 00:02:00,325
+Change rows contain complete resulting key states.
+
+24
+00:02:00,445 --> 00:02:08,212
+Replace each affected key in your application state, drain the change pages, and save the
+resulting state together with its cursor.
+
+25
+00:02:08,332 --> 00:02:12,860
+Your application chooses a network transport and manages subscriptions.
+
+26
+00:02:14,430 --> 00:02:17,820
+Watch the browser receive documents over server sent events.
+
+27
+00:02:17,940 --> 00:02:23,757
+Foldlite's worker runs the metrics WebAssembly module and applies changed rows by key.
+
+28
+00:02:23,877 --> 00:02:26,977
+Seven observations give us a starting point.
+
+29
+00:02:27,097 --> 00:02:32,066
+Watch latency drop to nineteen point five while checkout stays at one hundred.
+
+30
+00:02:32,186 --> 00:02:34,171
+Now add a checkout observation.
+
+31
+00:02:34,291 --> 00:02:36,323
+Pause the connection at cursor nine.
+
+32
+00:02:36,443 --> 00:02:39,078
+Three more observations arrive on the server.
+
+33
+00:02:39,198 --> 00:02:42,879
+Reconnect from the last applied cursor and catch up through twelve.
+
+34
+00:02:42,999 --> 00:02:44,798
+One more update arrives live.
+
+35
+00:02:46,368 --> 00:02:50,037
+Reliable streaming needs an explicit recovery story.
+
+36
+00:02:50,157 --> 00:02:57,819
+Register a subscriber before capturing its replay watermark, then replay the missing
+prefix before following live updates.
+
+37
+00:02:57,939 --> 00:03:03,675
+Foldlite's stream helper skips queued duplicates and uses bounded subscriber queues.
+
+38
+00:03:03,795 --> 00:03:05,966
+Overflow produces a gap event.
+
+39
+00:03:06,086 --> 00:03:11,159
+Reconnect from the last applied stream cursor, or bootstrap again when required.
+
+40
+00:03:11,279 --> 00:03:14,867
+Keep document stream cursors separate from view cursors.
+
+41
+00:03:14,987 --> 00:03:20,142
+After a native rebuild, expired view cursors require a fresh snapshot.
+
+42
+00:03:21,712 --> 00:03:24,614
+The portable part is especially interesting.
+
+43
+00:03:24,734 --> 00:03:29,459
+Write map and reduce in AssemblyScript and compile one WebAssembly module.
+
+44
+00:03:29,579 --> 00:03:33,933
+Those exact bytes run inside the native Rust engine and a browser worker.
+
+45
+00:03:34,053 --> 00:03:38,349
+Inputs and state are explicit, and the view must be deterministic.
+
+46
+00:03:38,469 --> 00:03:42,080
+The worker keeps computation away from the page's main thread.
+
+47
+00:03:42,200 --> 00:03:47,796
+The browser host owns in memory storage; it does not run the Rust durable log engine.
+
+48
+00:03:49,366 --> 00:03:51,676
+A native checkpoint accelerates recovery.
+
+49
+00:03:51,796 --> 00:03:57,078
+Its identity includes the exact module digest and a verified log prefix.
+
+50
+00:03:57,198 --> 00:04:03,503
+Reopen verifies the log, loads a valid cache, and computes the uncached suffix.
+
+51
+00:04:03,623 --> 00:04:10,461
+Lose the cache, or change the module bytes, and the engine rebuilds derived state from the
+original batches.
+
+52
+00:04:10,581 --> 00:04:16,305
+Preserve the document log and exact view artifact to reproduce an interpretation.
+
+53
+00:04:16,425 --> 00:04:21,103
+Stable document identities also make identical ingestion retries a no op.
+
+54
+00:04:22,673 --> 00:04:24,461
+You can model more than metrics.
+
+55
+00:04:24,581 --> 00:04:33,196
+The bundled catalogue view folds item events in ingestion order: add an item, rename it,
+then remove it from the result with a deletion event.
+
+56
+00:04:33,316 --> 00:04:35,789
+The source observations remain intact.
+
+57
+00:04:35,909 --> 00:04:39,229
+This fold is order sensitive, so it is not mergeable.
+
+58
+00:04:39,349 --> 00:04:43,993
+Implement merge only when independent states really can combine correctly.
+
+59
+00:04:44,113 --> 00:04:47,631
+Your application chooses the order of events before ingestion.
+
+60
+00:04:49,201 --> 00:04:51,210
+The current design has clear limits.
+
+61
+00:04:51,330 --> 00:04:55,358
+A native database has one active owner and one primary view.
+
+62
+00:04:55,478 --> 00:04:59,019
+You can also register additional Python callback views.
+
+63
+00:04:59,139 --> 00:05:01,833
+Change feeds require a portable view.
+
+64
+00:05:01,953 --> 00:05:05,169
+Host memory grows with documents, groups, and history.
+
+65
+00:05:05,289 --> 00:05:09,155
+Browser storage is in memory, so export before reload.
+
+66
+00:05:09,275 --> 00:05:13,989
+There is no built in replication or automatic multi client synchronization.
+
+67
+00:05:14,109 --> 00:05:17,661
+Your application owns the transport and bootstrap policy.
+
+68
+00:05:17,781 --> 00:05:24,701
+Those boundaries help you judge where this fits, without assuming distributed system
+features or unmeasured performance.
+
+69
+00:05:26,271 --> 00:05:32,169
+The compelling idea is a short, inspectable path from an accepted fact to a changed pixel.
+
+70
+00:05:32,289 --> 00:05:38,163
+Keep observations, maintain the view, apply updates by key, and make recovery deliberate.
+
+71
+00:05:38,283 --> 00:05:44,344
+That is a strong foundation for telemetry dashboards, activity feeds, and evolving
+catalogues.
+
+72
+00:05:44,464 --> 00:05:49,282
+Explore the playground, read the design, or run the demo included with this video.

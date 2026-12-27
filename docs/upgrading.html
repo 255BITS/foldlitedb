@@ -3,6 +3,57 @@
 <p class="lead">Existing <code>FOLDLOG2</code> document logs from 0.2.0 onward open directly. Only 0.1.x logs need the verified copy migration below. If you use <code>materialize_jsonl_view</code>, keep the original stream and choose a fresh cache path.</p>
 <p>The <a href="https://github.com/255BITS/foldlitedb/blob/master/CHANGELOG.md">consolidated changelog</a> covers every published release. The <a href="https://github.com/255BITS/foldlitedb/releases/tag/v0.2.0">0.2.0 release</a> includes distribution hashes and validation receipts.</p>
 
+<h2 id="reducer-bootstrap">After 0.7.0 · Recreate numeric reducer bootstraps (unreleased)</h2>
+<p>The rebuilt <code>reducer.wasm</code> has a different digest. The document log format
+and bundled portable view bytes are unchanged. If you only use the portable
+<code>metrics</code> or <code>catalogue</code> views, no bootstrap work is needed.</p>
+<ol>
+  <li>Pause writers and consumers at a known source boundary. Back up the closed log,
+  saved bootstraps, old package, matching browser reducer assets and the inputs to
+  your map. Record the old finalized result and each bootstrap's identity, reducer
+  and half-open coverage <code>[start, end)</code> using the old package.</li>
+  <li>In an isolated environment with the new package, start a fresh
+  <code>bootstrap</code> at the original <code>start</code>. Recreate the contributions
+  from the authoritative stream, including positions, frame boundaries and frames
+  that emitted nothing. If the prefix is unavailable, keep the old package and
+  recover the inputs first. Never replace the digest on saved state.</li>
+</ol>
+<p>This runnable example replays three records from offset 10. The middle
+record emitted no contribution. Replace the saved metadata, frames and expected
+result with those from your application.</p>
+<pre data-run="python"><code>from foldlitedb.reducers import Reducer, append_frame, bootstrap, validate_bootstrap
+
+runtime = Reducer()
+identity = "events/g1/latency"
+start, end = 10, 13
+expected = {"count": 2, "value": 18}
+frames = [
+    (10, 11, [{"value": 14, "position": [10, "doc-10"]}]),
+    (11, 12, []),
+    (12, 13, [{"value": 22, "position": [12, "doc-12"]}]),
+]
+fresh = bootstrap(runtime, "mean/v1", identity, start=start)
+for left, right, values in frames:
+    fresh = append_frame(runtime, fresh, identity=identity,
+                         start=left, end=right, values=values)
+validate_bootstrap(runtime, fresh)
+if fresh["end"] != end or runtime.finalize(fresh["state"]) != expected:
+    raise ValueError("Check replay coverage and contributions before switching")</code></pre>
+<ol start="3">
+  <li>Save the verified result separately. Switch producers, browser reducer
+  assets and consumers together. Continue with the first frame starting at
+  <code>fresh["end"]</code>. An old bootstrap will fail digest validation.</li>
+  <li>For <code>RustReducer</code> callbacks, reopen a working copy with the same view
+  and allow one replay from retained documents. Obtain a fresh callback snapshot.
+  For a marked external projection, <code>materialize_jsonl_view</code> rereads the
+  original stream on the first run. Make that prefix available and allow time
+  for it to finish. Compare results before resuming writers.</li>
+</ol>
+<p>To roll back, stop the new readers and writers and restore the old package,
+matching browser assets and original bootstraps together. Resume replay from
+their saved boundaries, including any writes accepted after cutover. The log
+can reopen directly. Keep the authoritative stream for external projections.</p>
+
 <h2 id="from-06">Upgrade from 0.6.0</h2>
 <ol>
   <li>Close the database, back up the log, and install <code>foldlitedb==0.7.0</code> in a separate environment. Existing logs, checkpoints, saved cursors and marked external projections remain compatible.</li>

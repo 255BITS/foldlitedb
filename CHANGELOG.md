@@ -5,6 +5,29 @@ Release dates below are UTC publication dates. See the
 before moving existing databases to 0.7.0. Each version links its GitHub release;
 the 0.2.0 release also includes a receipt for its tested distributions.
 
+## Unreleased
+
+### Upgrading
+
+- The document format and bundled portable view modules are unchanged. The
+  separate numeric reducer was rebuilt. [Replay persisted bootstraps](docs/upgrading.html#reducer-bootstrap)
+  from the original projection frames before switching consumers to its new digest.
+- Views that use `RustReducer` replay their retained documents once. External
+  projections using it need their original stream available to reread the prefix.
+  Check the results and refresh callback snapshots after replay.
+
+### Maintenance
+
+- Update sha2 to 0.11, PyO3 to 0.30 and serde. Rebuild the numeric reducer with
+  the existing Rust 1.90.0 toolchain. Ship this change in a new package version,
+  separately from the digest-preserving dependency update below.
+
+### Digest-preserving dependency update
+
+- Update uuid, ryu-js and transitive native crates, and compile the bundled views
+  with AssemblyScript 0.28.21. The bundled Wasm modules and their digests are
+  unchanged in this update, so checkpoints and cursors stay valid.
+
 ## [0.7.0](https://github.com/255BITS/foldlitedb/releases/tag/v0.7.0) — 2026-12-22
 
 ### Upgrading

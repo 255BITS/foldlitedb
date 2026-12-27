@@ -226,7 +226,7 @@ impl Engine {
     /// The module is validated before any destructive reset operation.
     pub fn open_with_options(path: &str, module_bytes: &[u8], reset: bool) -> Result<Self> {
         let runtime = Runtime::new(module_bytes)?;
-        let module_sha256 = format!("{:x}", Sha256::digest(module_bytes));
+        let module_sha256 = sha256_hex(module_bytes);
         let mut storage = Storage::open_with_options(path, reset)?;
         let (candidate, mut cache_status, cache_bytes) = if reset {
             match &storage {
@@ -1127,6 +1127,15 @@ fn stage_views(runtime: &Runtime, state: &State, staged: &mut Stage) -> TypedRes
         });
     }
     Ok(())
+}
+
+/// Lowercase hexadecimal SHA-256, the spelling of module and selector digests
+/// in cursors, checkpoints and manifests.
+pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn cursor_error(message: &str) -> String {

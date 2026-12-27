@@ -12,7 +12,7 @@ and the AssemblyScript compiler are build tools and are not bundled as runtimes
 in these Wasm modules. This notice does not claim those tools are linked into
 the modules.
 
-AssemblyScript 0.28.20 runtime and standard library
+AssemblyScript 0.28.21 runtime and standard library
 Source: npm assemblyscript/LICENSE
 ------------------------------------------------------------------------
                                  Apache License
@@ -217,7 +217,7 @@ Source: npm assemblyscript/LICENSE
    See the License for the specific language governing permissions and
    limitations under the License.
 
-AssemblyScript 0.28.20 upstream attribution notice
+AssemblyScript 0.28.21 upstream attribution notice
 Source: npm assemblyscript/NOTICE
 ------------------------------------------------------------------------
 The following authors have all licensed their contributions to AssemblyScript
