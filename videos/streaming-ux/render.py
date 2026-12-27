@@ -42,7 +42,6 @@ GREEN = "#5be2c0"
 BLUE = "#80b9ff"
 GOLD = "#ffca80"
 SCALE = 1.5
-DEMO_CUES = (0, 0.59, 0.705, 0.735, 0.79, 0.86, 0.96)
 
 
 def ffmpeg():
@@ -148,7 +147,7 @@ def particles(c, points, t, color):
     length = sum(lengths)
     for phase in (0, 0.34, 0.68):
         cursor = ((t * 0.16 + phase) % 1) * length
-        for (a, b), segment in zip(pairwise(points), lengths):
+        for (a, b), segment in zip(pairwise(points), lengths, strict=True):
             if cursor <= segment:
                 u = cursor / segment
                 c.dot((a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u), 4, color)
@@ -291,8 +290,9 @@ def content(c, scene, t, duration):
             405,
             [
                 ("snapshot = db.query()", BLUE),
-                ("changes = db.changes(since=cursor)", WHITE),
-                ("by_key[row.key] = row.result", GREEN),
+                ("changes = db.changes(since=snapshot.cursor)", WHITE),
+                ("for row in changes.rows:", WHITE),
+                ("    by_key[row.key] = row.result", GREEN),
             ],
             w=675,
             title="Python • pagination omitted here",
@@ -313,14 +313,19 @@ def content(c, scene, t, duration):
             width=377,
         )
     elif ident == "demo":
-        stages = json.loads((BUILD / "demo/verification.json").read_text())["stages"]
+        capture = json.loads((BUILD / "demo/verification.json").read_text())
+        stages = capture["stages"]
         # The actual browser states follow the narration: first the keyed update,
         # then disconnection, backlog, reconnect, and the resumed live tail.
-        index = max(i for i, start in enumerate(DEMO_CUES) if p >= start)
+        index = content_stage(scene, t, duration)
         img = demo_image(stages[index]["file"])
         c.image.paste(img, (round(124 * SCALE), round(191 * SCALE)))
         c.text(
-            (125, 175), "REAL CHROMIUM CAPTURE / BUNDLED METRICS.WASM", 10, BLUE, "mono"
+            (125, 175),
+            f"CHROMIUM  /  FOLDLITE DB {capture['foldlitedb_version']}  /  METRICS.WASM  {capture['module_sha256'][:12]}",
+            10,
+            BLUE,
+            "mono",
         )
         c.box((76, 583, 1204, 614), fill="#14342f", outline="#2d6d5d", radius=6)
         c.text((93, 587), stages[index]["label"], 16, GREEN, "semibold")
@@ -427,7 +432,7 @@ def content(c, scene, t, duration):
         c.text((774, 507), "Source facts remain intact.", 19, GREEN)
     elif ident == "boundaries":
         items = [
-            ("NATIVE HOST", "One view per DB", "One active owner"),
+            ("NATIVE HOST", "One active log owner", "Primary view + callbacks"),
             ("BROWSER HOST", "In-memory storage", "Export before reload"),
             ("APPLICATION", "Owns network transport", "Owns bootstrap + recovery"),
         ]
@@ -481,7 +486,7 @@ def content_stage(scene, t, duration):
     if scene["id"] == "ordered":
         return min(2, int(p * 3))
     if scene["id"] == "demo":
-        return max(i for i, start in enumerate(DEMO_CUES) if p >= start)
+        return max(i for i, start in enumerate(scene["cues"]) if p >= start)
     return 0
 
 
@@ -493,7 +498,7 @@ def background(scene_json, duration, stage, index):
         "incremental": (0.2, 0.7),
         "ordered": (0.1, 0.5, 0.9),
         "demo": tuple(
-            (start + end) / 2 for start, end in zip(DEMO_CUES, (*DEMO_CUES[1:], 1))
+            (left + right) / 2 for left, right in pairwise([*scene.get("cues", []), 1])
         ),
     }
     t = duration * representative.get(scene["id"], (0,))[stage]
@@ -516,7 +521,10 @@ def background(scene_json, duration, stage, index):
 def frame(scene, t, duration, elapsed, total, caption="", index=0):
     # Text and diagram shapes are static between semantic changes. Cache them;
     # only particles, captions and the progress line need drawing each frame.
-    key = json.dumps({k: scene[k] for k in ("id", "label", "title")}, sort_keys=True)
+    key = json.dumps(
+        {k: scene[k] for k in ("id", "label", "title", "cues") if k in scene},
+        sort_keys=True,
+    )
     picture, flows, origin = background(
         key, duration, content_stage(scene, t, duration), index
     )
@@ -570,6 +578,7 @@ def make_audio(story):
 
     for entry in story:
         start = position / rate
+        first_caption = len(captions)
         silence(0.65)
         for sentence in re.split(r"(?<=[.!?])\s+", entry["narration"]):
             digest = hashlib.sha256((MODEL + "|0.97|" + sentence).encode()).hexdigest()[
@@ -599,7 +608,15 @@ def make_audio(story):
             captions.append({"start": begin, "end": position / rate, "text": sentence})
             silence(0.12)
         silence(0.8)
-        scenes.append({**entry, "start": start, "duration": position / rate - start})
+        scene = {**entry, "start": start, "duration": position / rate - start}
+        if scene["id"] == "demo":
+            # The first three sentences introduce the initial snapshot.
+            # Each subsequent sentence advances one verified browser capture.
+            scene["cues"] = [0] + [
+                (cap["start"] - start) / scene["duration"]
+                for cap in captions[first_caption + 3 :]
+            ]
+        scenes.append(scene)
         print(f"Audio ready: {entry['id']} ({scenes[-1]['duration']:.1f}s)", flush=True)
     with wave.open(str(BUILD / "narration.wav"), "wb") as wav:
         wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
@@ -637,7 +654,7 @@ def write_text_tracks(timeline):
         ";FFMETADATA1",
         "title=Foldlite DB: from immutable facts to a live web UX",
         "artist=Foldlite DB",
-        "comment=Generated from source; synthetic Piper narration. Demo uses actual bundled Wasm.",
+        "comment=Synthetic Piper narration. Captured in Chromium with the bundled metrics module.",
     ]
     for i, scene in enumerate(timeline["scenes"]):
         end = (
@@ -657,7 +674,7 @@ def write_text_tracks(timeline):
     (BUILD / "metadata.txt").write_text("\n".join(metadata) + "\n")
 
 
-def render_video(timeline, fps):
+def render_video(timeline, fps, threads):
     target = HERE / "foldlitedb-streaming-ux.mp4"
     raw = BUILD / "picture.mp4"
     total = timeline["duration"]
@@ -666,6 +683,8 @@ def render_video(timeline, fps):
         "-hide_banner",
         "-loglevel",
         "error",
+        "-filter_threads",
+        str(threads),
         "-y",
         "-f",
         "rawvideo",
@@ -687,7 +706,7 @@ def render_video(timeline, fps):
         "-pix_fmt",
         "yuv420p",
         "-threads",
-        "4",
+        str(threads),
         str(raw),
     ]
     process = subprocess.Popen(command, stdin=subprocess.PIPE)
@@ -782,6 +801,9 @@ def render_video(timeline, fps):
         ],
         check=True,
     )
+    (HERE / "verification.json").write_bytes(
+        (BUILD / "demo/verification.json").read_bytes()
+    )
     print(f"Video: {target} ({target.stat().st_size / 1024**2:.1f} MiB)", flush=True)
 
 
@@ -818,18 +840,36 @@ def main():
         help="Use a cached timeline to render stills only",
     )
     parser.add_argument("--fps", type=int, default=24)
+    parser.add_argument(
+        "--threads", type=int, default=4, help="FFmpeg video encoder threads"
+    )
     args = parser.parse_args()
     BUILD.mkdir(parents=True, exist_ok=True)
     if not (BUILD / "demo/verification.json").exists():
         raise SystemExit("First run: python videos/streaming-ux/demo.py --capture")
+    from foldlitedb import View, __version__
+
+    capture = json.loads((BUILD / "demo/verification.json").read_text())
+    if (
+        capture.get("module_sha256") != View.bundled("metrics").sha256
+        or capture.get("foldlitedb_version") != __version__
+    ):
+        raise SystemExit(
+            "Installed wheel differs from the recording. Run demo.py --capture again."
+        )
     if args.preview:
         timeline = json.loads((BUILD / "timeline.json").read_text())
     else:
         timeline = make_audio(json.loads((HERE / "story.json").read_text()))
+    demo = next(scene for scene in timeline["scenes"] if scene["id"] == "demo")
+    if len(demo.get("cues", [])) != len(capture["stages"]):
+        raise SystemExit(
+            "Match narration cues to browser stages, then regenerate the timeline."
+        )
     write_text_tracks(timeline)
     previews(timeline)
     if not args.audio_only and not args.preview:
-        render_video(timeline, args.fps)
+        render_video(timeline, args.fps, args.threads)
 
 
 if __name__ == "__main__":

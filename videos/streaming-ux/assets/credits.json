@@ -1,5 +1,5 @@
 {
-  "visuals": "Original procedural graphics rendered by render.py; browser captures from demo.py using this checkout's metrics.wasm.",
+  "visuals": "Original procedural graphics rendered by render.py. Browser captures from demo.py use the metrics.wasm module packaged in Foldlite DB 0.7.0.",
   "narration": {
     "disclosure": "Synthetic narration, generated locally with Piper 1.4.2. No human speaker endorsement is implied.",
     "voice": "en_US-ljspeech-high",
